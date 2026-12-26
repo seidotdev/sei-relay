@@ -1,0 +1,54 @@
+# Sei Relay
+
+This repository owns the relay server, the sign-in service of the official relay, and the format of
+the grants that both use. The [Sei repository](https://github.com/seidotdev/sei) owns the daemon, the
+clients and the user guide for relays.
+
+## Boundaries
+
+- **Dependencies go one way.** Sei uses `sei-relay-grant` at a fixed version. Nothing here depends on
+  a crate of the Sei repository.
+- **`sei-relay-grant` stays small.** It builds natively and for `wasm32-unknown-unknown`. It reads no
+  clock, file or network: the caller passes the time.
+- **The grant format is a promise.** Space certificates and device grants never end, so version 1
+  must stay readable. Never edit `tests/vectors.json` to make a test pass. A change needs a new
+  version, and relays must know it before a Space uses it.
+- **A relay learns as little as it can.** Never log an address, an endpoint, a URL or a grant. Log
+  totals.
+
+## Public text
+
+- Write code, comments, documentation and commit messages in plain English and in Sei's own voice.
+- Compare Sei with no other product. Leave out private labels, hosts and paths.
+- No secret and no real host goes into this repository. Keys in tests are made up.
+
+## Copied files
+
+Another project's name appears only in `NOTICE`, in `LICENSE-APACHE` and in the header of a file
+copied from it. Such a file keeps its original license header. Add these lines to the same comment,
+without a blank line in between:
+
+```text
+ * Source: <URL of the original file, with the full commit>
+ * Modified by Sei.
+```
+
+A crate with a copied file has `license = "MIT AND Apache-2.0"` and links `NOTICE` and
+`LICENSE-APACHE` into its own directory, so that its package holds them. Copy what applies from the
+`NOTICE` of the other project into ours.
+
+## Checks
+
+Run these before you finish. CI runs them too.
+
+```sh
+python3 scripts/check-public.py
+bash scripts/check-dependencies.sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked -p sei-relay-grant --target wasm32-unknown-unknown
+```
+
+Test what can break at a real boundary: grants, admission, limits. Do not weaken a test to make it
+pass.
