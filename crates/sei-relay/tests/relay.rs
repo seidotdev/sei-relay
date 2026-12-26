@@ -493,6 +493,12 @@ async fn a_blocked_account_loses_the_relay() {
             .contains("ALARM: cannot read the block list")
     );
     relay.stop().await;
+    // The last good answer was some time ago.
+    let file = state.path().join("blocked.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    kept["read"] = (now() - 1000).into();
+    std::fs::write(&file, kept.to_string()).unwrap();
     let nobody = format!("http://127.0.0.1:{}/blocked", free_port());
     let (relay, url) = with_accounts(state.path(), &["--block-list", &nobody]).await;
     assert!(raw(&url, key(1), Some(&certificate(1, 1))).await.is_err());
@@ -503,6 +509,14 @@ async fn a_blocked_account_loses_the_relay() {
         output.contains("ALARM: cannot read the block list"),
         "{output}"
     );
+    let age = relay.total("sei_relay_block_list_age_seconds").await;
+    assert!((1000..1030).contains(&age), "{age}");
+    relay.stop().await;
+    // An older relay did not note when that was.
+    kept.as_object_mut().unwrap().remove("read");
+    std::fs::write(&file, kept.to_string()).unwrap();
+    let (_relay, url) = with_accounts(state.path(), &["--block-list", &nobody]).await;
+    assert!(raw(&url, key(1), Some(&certificate(1, 1))).await.is_err());
 }
 
 /// The loopback interface stands in for the one to the internet.

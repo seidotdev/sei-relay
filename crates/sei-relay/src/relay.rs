@@ -185,7 +185,7 @@ pub struct Relay {
     metrics: Arc<Metrics>,
     refused: [AtomicU64; REFUSALS.len()],
     pub month_bytes: AtomicU64,
-    /// Seconds since 1970. 0 without a block list.
+    /// Seconds since 1970. 0 without a block list, or when none was ever read.
     pub block_list_read: AtomicU64,
     state: Mutex<State>,
 }

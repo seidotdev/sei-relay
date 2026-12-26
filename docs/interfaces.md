@@ -147,5 +147,5 @@ status 429 behind a proxy.
 | `sei_relay_month_sent_bytes` | What counts toward `--month-egress` |
 | `sei_relay_relayed_bytes_total` | Packets passed on, without headers |
 | `sei_relay_dropped_packets_total` | Packets for a receiver that was too slow |
-| `sei_relay_block_list_age_seconds` | Since the last good answer |
+| `sei_relay_block_list_age_seconds` | Since the last good answer, also when that was before a restart |
 | `sei_relay_refused_total{reason="…"}` | By reason |

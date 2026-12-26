@@ -1,6 +1,6 @@
 //! The accounts that the sign-in service has blocked. `docs/interfaces.md` has the format.
 
-use crate::{Result, month::save};
+use crate::{Result, month::save, relay::now};
 use data_encoding::HEXLOWER;
 use iroh_relay::tls::{CaTlsConfig, default_provider};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,9 @@ struct Known {
     /// The number of the newest entry.
     after: u64,
     accounts: Vec<String>,
+    /// When the last good answer came, in seconds since 1970. An older relay did not note it.
+    #[serde(default)]
+    read: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,7 +89,8 @@ impl BlockList {
             .await
             .map_err(reqwest::Error::without_url)?;
             if page.blocked.is_empty() {
-                return Ok(());
+                self.known.read = now();
+                return save(&self.file, &self.known);
             }
             for entry in page.blocked {
                 if entry.number <= self.known.after {
@@ -98,6 +102,11 @@ impl BlockList {
             }
             save(&self.file, &self.known)?;
         }
+    }
+
+    /// When the last good answer came. 0 when that is not known.
+    pub fn read(&self) -> u64 {
+        self.known.read
     }
 
     pub fn accounts(&self) -> Result<HashSet<[u8; 16]>> {

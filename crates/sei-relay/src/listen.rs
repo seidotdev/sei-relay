@@ -142,6 +142,7 @@ impl Server {
             (Some(url), Some(state)) => {
                 let mut list = BlockList::open(url.clone(), state)?;
                 let every = Duration::from_secs(args.block_list_every);
+                relay.block_list_read.store(list.read(), Relaxed);
                 // A list from before is good enough to start with: a restart has to be quick.
                 if !relay.block(list.accounts()?) {
                     pull(&relay, &mut list).await?;
@@ -294,12 +295,12 @@ fn bind(addr: SocketAddr) -> Result<TcpListener> {
 
 /// Brings the block list up to date. Without an answer the old one stays in force.
 async fn pull(relay: &Relay, list: &mut BlockList) -> Result<()> {
-    match list.pull().await {
-        Ok(()) => relay.block_list_read.store(relay::now(), Relaxed),
-        Err(error) => log(format!(
+    if let Err(error) = list.pull().await {
+        log(format!(
             "ALARM: cannot read the block list, the old one stays: {error}"
-        )),
+        ));
     }
+    relay.block_list_read.store(list.read(), Relaxed);
     relay.block(list.accounts()?);
     Ok(())
 }
