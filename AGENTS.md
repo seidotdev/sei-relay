@@ -13,6 +13,9 @@ clients and the user guide for relays.
 - **The grant format is a promise.** Space certificates and device grants never end, so version 1
   must stay readable. Never edit `tests/vectors.json` to make a test pass. A change needs a new
   version, and relays must know it before a Space uses it.
+- **`sei-relay` builds on parts of `iroh-relay` that may change in any release**, so its version is
+  exact. Before you raise it, compare `iroh-relay/tests/relay_axum.rs`, the numbers of the frame types
+  that `Link::may_send` reads, and what a connection does after its stream ends.
 - **A relay learns as little as it can.** Never log an address, an endpoint, a URL or a grant. Log
   totals.
 

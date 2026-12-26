@@ -1,0 +1,598 @@
+//! Who gets in, whom they reach, and how fast.
+//!
+//! Every Space has a table of connections of its own, so that a device reaches the Space that
+//! vouched for it and nobody else. The part that joins axum and iroh-relay started from an example
+//! of iroh-relay, see NOTICE.
+
+use crate::{
+    limits::{Bucket, SharedBucket, Slot, Sources},
+    log,
+};
+use axum::extract::ws::{Message, WebSocket};
+use bytes::Bytes;
+use iroh_base::EndpointId;
+use iroh_relay::{
+    ExportKeyingMaterial, KeyCache,
+    http::{CLIENT_AUTH_HEADER, ProtocolVersion},
+    protos::{handshake, streams::StreamError},
+    server::{
+        Access, ClientRequest, Metrics, OnDisconnectGuard, RelayUrls, client::Config,
+        clients::Clients, streams::RelayedStream,
+    },
+};
+use n0_error::{AnyError, anyerr};
+use n0_future::{Sink, Stream};
+use sei_relay_grant::{Verified, VerifyingKey, verify};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    task::{Context, Poll, ready},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::{Instant, Sleep, sleep_until, timeout_at};
+use tokio_util::sync::CancellationToken;
+
+/// How long the devices of a Space may wait for it on the relay. Refused at once, a device comes
+/// back only half a minute after its Space, because it tries less and less often.
+const AWAY: Duration = Duration::from_secs(10 * 60);
+
+/// Frames that may wait for one receiver. More of them only make everything of an account later,
+/// and take memory for receivers that do not read.
+const QUEUE: usize = 16;
+
+/// How long a write may take. That includes the wait for the allowance of the account, which all
+/// its connections share: too short, and many busy devices would cut each other off.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+type Account = [u8; 16];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Account(Account),
+    /// There are no accounts here.
+    Space(EndpointId),
+}
+
+/// One Space and everybody it vouched for.
+struct Space {
+    id: EndpointId,
+    owner: Owner,
+    clients: Clients,
+    egress: Option<SharedBucket>,
+    /// Ends every connection of the table.
+    closed: CancellationToken,
+    presence: Mutex<Presence>,
+}
+
+struct Presence {
+    /// Connections of the Space itself.
+    online: usize,
+    left: Instant,
+}
+
+impl Space {
+    fn reachable(&self) -> bool {
+        let presence = self.presence.lock().unwrap();
+        presence.online > 0 || presence.left.elapsed() < AWAY
+    }
+}
+
+/// An admitted connection. Dropped with it.
+struct Seat {
+    space: Arc<Space>,
+    is_space: bool,
+    /// When a provisional grant ends.
+    until: Option<Instant>,
+}
+
+impl Seat {
+    fn new(space: Arc<Space>, is_space: bool, until: Option<Instant>) -> Self {
+        if is_space {
+            space.presence.lock().unwrap().online += 1;
+        }
+        Self {
+            space,
+            is_space,
+            until,
+        }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if self.is_space {
+            let mut presence = self.space.presence.lock().unwrap();
+            presence.online -= 1;
+            presence.left = Instant::now();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    BadGrant,
+    Expired,
+    SignInNeeded,
+    Blocked,
+    NotAllowed,
+    SpaceOffline,
+    MonthUsedUp,
+    // These end a connection before anybody has logged in.
+    WrongKeyOrUrl,
+    LoginFailed,
+    OldProtocol,
+    TooManyConnections,
+}
+
+use Refusal::*;
+const REFUSALS: [Refusal; 11] = [
+    BadGrant,
+    Expired,
+    SignInNeeded,
+    Blocked,
+    NotAllowed,
+    SpaceOffline,
+    MonthUsedUp,
+    WrongKeyOrUrl,
+    LoginFailed,
+    OldProtocol,
+    TooManyConnections,
+];
+
+impl Refusal {
+    /// `docs/interfaces.md` promises these to clients.
+    fn code(self) -> &'static str {
+        match self {
+            BadGrant => "bad-grant",
+            Expired => "expired",
+            SignInNeeded => "sign-in-needed",
+            Blocked => "blocked",
+            NotAllowed => "not-allowed",
+            SpaceOffline => "space-offline",
+            MonthUsedUp => "month-used-up",
+            WrongKeyOrUrl => "wrong-key-or-url",
+            LoginFailed => "login-failed",
+            OldProtocol => "old-protocol",
+            TooManyConnections => "too-many-connections",
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    spaces: HashMap<EndpointId, Arc<Space>>,
+    blocked: HashSet<Account>,
+    /// The line for the month is reached. The day on which the relay opens again.
+    reopens: Option<String>,
+}
+
+pub struct Relay {
+    urls: RelayUrls,
+    account_keys: Vec<(u8, VerifyingKey)>,
+    allowed: HashSet<EndpointId>,
+    account_egress: u32,
+    pub sources: Sources,
+    keys: KeyCache,
+    metrics: Arc<Metrics>,
+    refused: [AtomicU64; REFUSALS.len()],
+    pub month_bytes: AtomicU64,
+    /// Seconds since 1970. 0 without a block list.
+    pub block_list_read: AtomicU64,
+    state: Mutex<State>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+impl Relay {
+    pub fn new(
+        urls: RelayUrls,
+        account_keys: Vec<(u8, VerifyingKey)>,
+        allowed: HashSet<EndpointId>,
+        account_egress: u32,
+        sources: Sources,
+    ) -> Self {
+        Self {
+            urls,
+            account_keys,
+            allowed,
+            account_egress,
+            sources,
+            keys: KeyCache::new(1 << 16),
+            metrics: Arc::default(),
+            refused: Default::default(),
+            month_bytes: AtomicU64::new(0),
+            block_list_read: AtomicU64::new(0),
+            state: Mutex::default(),
+        }
+    }
+
+    pub fn count(&self, refusal: Refusal) {
+        self.refused[refusal as usize].fetch_add(1, Relaxed);
+    }
+
+    /// Decides about `peer`, whose key the handshake has proved.
+    fn admit(&self, peer: EndpointId, grant: Option<&str>) -> Result<Seat, Refusal> {
+        let now = now();
+        let verified = grant
+            .map(|grant| verify(grant, peer.as_bytes(), now, &self.account_keys))
+            .transpose()
+            .map_err(|error| match error {
+                sei_relay_grant::Error::Expired => Expired,
+                _ => BadGrant,
+            })?;
+        // Without a grant it is a Space: only a Space may do without one.
+        let id = match &verified {
+            None | Some(Verified::Space { .. }) => peer,
+            Some(Verified::Device { space } | Verified::Provisional { space, .. }) => {
+                EndpointId::from_bytes(space).map_err(|_| BadGrant)?
+            }
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.reopens.is_some() {
+            return Err(MonthUsedUp);
+        }
+        if !self.allowed.is_empty() && !self.allowed.contains(&id) {
+            return Err(NotAllowed);
+        }
+        let owner = match verified {
+            Some(Verified::Space { account }) if state.blocked.contains(&account) => {
+                return Err(Blocked);
+            }
+            Some(Verified::Space { account }) => Owner::Account(account),
+            None if !self.account_keys.is_empty() => return Err(SignInNeeded),
+            None => Owner::Space(id),
+            Some(Verified::Device { .. } | Verified::Provisional { .. }) => {
+                let space = state.spaces.get(&id).filter(|space| space.reachable());
+                let until = match verified {
+                    Some(Verified::Provisional { expires_at, .. }) => {
+                        Some(Instant::now() + Duration::from_secs(expires_at - now))
+                    }
+                    _ => None,
+                };
+                return Ok(Seat::new(space.ok_or(SpaceOffline)?.clone(), false, until));
+            }
+        };
+        if let Some(space) = state.spaces.get(&id) {
+            if space.owner == owner {
+                return Ok(Seat::new(space.clone(), true, None));
+            }
+            // It signed in with another account. What the old one paid for ends.
+            space.closed.cancel();
+        }
+        // All Spaces of an account share its allowance. A Space logs in rarely enough to look
+        // through all of them.
+        let shared = state.spaces.values().find(|space| space.owner == owner);
+        let space = Arc::new(Space {
+            id,
+            owner,
+            clients: Clients::default(),
+            egress: match shared {
+                Some(space) => space.egress.clone(),
+                None => Bucket::egress(self.account_egress),
+            },
+            closed: CancellationToken::new(),
+            presence: Mutex::new(Presence {
+                online: 0,
+                left: Instant::now(),
+            }),
+        });
+        state.spaces.insert(id, space.clone());
+        Ok(Seat::new(space, true, None))
+    }
+
+    /// Ends every connection of these accounts and lets them in no more. Says if there are any.
+    pub fn block(&self, accounts: HashSet<Account>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.spaces.retain(|_, space| match space.owner {
+            Owner::Account(account) if accounts.contains(&account) => {
+                space.closed.cancel();
+                false
+            }
+            _ => true,
+        });
+        state.blocked = accounts;
+        !state.blocked.is_empty()
+    }
+
+    /// Closes at the line for the month, and opens again in the next one.
+    pub fn month(&self, bytes: u64, reopens: Option<String>) {
+        self.month_bytes.store(bytes, Relaxed);
+        let mut state = self.state.lock().unwrap();
+        if state.reopens.is_some() != reopens.is_some() {
+            log(match &reopens {
+                Some(day) => {
+                    format!("ALARM: closed until {day}: the traffic of the month is used up")
+                }
+                None => "a new month: open again".into(),
+            });
+        }
+        if reopens.is_some() {
+            state.end_all();
+        }
+        state.reopens = reopens;
+    }
+
+    pub fn end_all(&self) {
+        self.state.lock().unwrap().end_all();
+    }
+
+    /// Forgets the Spaces that have been away for too long, and sends their waiting devices off.
+    pub fn sweep(&self) {
+        self.state.lock().unwrap().spaces.retain(|_, space| {
+            let stays = space.reachable();
+            if !stays {
+                space.closed.cancel();
+            }
+            stays
+        });
+        self.sources.sweep();
+    }
+
+    pub fn connections(&self) -> u64 {
+        // This order: one that ends in between must not make it negative.
+        let ended = self.metrics.disconnects.get();
+        self.metrics.accepts.get() - ended
+    }
+
+    /// Totals in the text format of Prometheus.
+    pub fn totals(&self) -> String {
+        let mut text = String::new();
+        let mut line = |name: &str, value: u64| writeln!(text, "sei_relay_{name} {value}").unwrap();
+        let (spaces, open) = {
+            let state = self.state.lock().unwrap();
+            (state.spaces.len(), state.reopens.is_none())
+        };
+        line("open", open.into());
+        line("connections", self.connections());
+        line("spaces", spaces as u64);
+        line("month_sent_bytes", self.month_bytes.load(Relaxed));
+        line("relayed_bytes_total", self.metrics.bytes_sent.get());
+        line(
+            "dropped_packets_total",
+            self.metrics.send_packets_dropped_recipient_queue.get(),
+        );
+        let read = self.block_list_read.load(Relaxed);
+        if read > 0 {
+            line("block_list_age_seconds", now().saturating_sub(read));
+        }
+        for refusal in REFUSALS {
+            let name = format!("refused_total{{reason=\"{}\"}}", refusal.code());
+            line(&name, self.refused[refusal as usize].load(Relaxed));
+        }
+        text
+    }
+}
+
+impl State {
+    fn end_all(&mut self) {
+        for (_, space) in self.spaces.drain() {
+            space.closed.cancel();
+        }
+    }
+}
+
+/// Runs the login of one connection and hands it to the table of its Space. `logged_in` lifts the
+/// time limit for that.
+pub async fn serve(
+    relay: Arc<Relay>,
+    socket: WebSocket,
+    parts: axum::http::request::Parts,
+    slot: Arc<Slot>,
+    logged_in: impl FnOnce(),
+) {
+    let auth = parts.headers.get(CLIENT_AUTH_HEADER).cloned();
+    let mut io = Link {
+        socket,
+        only: None,
+        egress: [None, slot.egress()],
+        wait: None,
+        over: Box::pin(std::future::pending()),
+        ended: false,
+        _slot: slot,
+        seat: None,
+    };
+    let proven = match handshake::serverside_url_bound(&mut io, auth, &relay.urls).await {
+        Ok(proven) => proven,
+        Err(handshake::Error::ServerDeniedAuth { .. }) => return relay.count(WrongKeyOrUrl),
+        Err(_) => return relay.count(LoginFailed),
+    };
+    let peer = proven.client_key;
+    // Never print this request: it holds the grant.
+    let grant = ClientRequest::new(peer, ProtocolVersion::V3, parts).auth_token();
+    let seat = match relay.admit(peer, grant.as_deref()) {
+        Ok(seat) => seat,
+        Err(refusal) => {
+            relay.count(refusal);
+            let mut reason = refusal.code().to_owned();
+            if let (MonthUsedUp, Some(day)) = (refusal, &relay.state.lock().unwrap().reopens) {
+                reason = format!("{reason}: open again on {day}");
+            }
+            // An error either way: that it is refused, or that it has already gone.
+            let _ = proven
+                .authorize_if(
+                    Access::Deny {
+                        reason: Some(reason),
+                    },
+                    &mut io,
+                )
+                .await;
+            return;
+        }
+    };
+    if proven.authorize_if(Access::Allow, &mut io).await.is_err() {
+        return relay.count(LoginFailed);
+    }
+    let space = seat.space.clone();
+    io.only = (!seat.is_space).then_some(space.id);
+    io.egress[0] = space.egress.clone();
+    let (closed, until) = (space.closed.clone(), seat.until);
+    io.over = Box::pin(async move {
+        match until {
+            Some(until) => drop(timeout_at(until, closed.cancelled()).await),
+            None => closed.cancelled().await,
+        }
+    });
+    io.seat = Some(seat);
+    let stream = RelayedStream::new(io, relay.keys.clone());
+    let mut config = Config::new(OnDisconnectGuard::empty(peer), stream, ProtocolVersion::V3);
+    config.write_timeout = WRITE_TIMEOUT;
+    config.channel_capacity = QUEUE;
+    space.clients.register(config, relay.metrics.clone());
+    logged_in();
+}
+
+/// Joins a WebSocket of axum to iroh-relay. It drops what is for somebody else, waits when an
+/// allowance is used up, and ends when its connection has to.
+struct Link {
+    socket: WebSocket,
+    /// The only receiver that this connection may send to.
+    only: Option<EndpointId>,
+    /// The allowances of its account and of its source address.
+    egress: [Option<SharedBucket>; 2],
+    wait: Option<Pin<Box<Sleep>>>,
+    over: Pin<Box<dyn Future<Output = ()> + Send>>,
+    ended: bool,
+    _slot: Arc<Slot>,
+    seat: Option<Seat>,
+}
+
+impl Link {
+    fn poll_over(&mut self, cx: &mut Context<'_>) -> bool {
+        self.ended = self.ended || self.over.as_mut().poll(cx).is_ready();
+        self.ended
+    }
+
+    /// Every step of a write asks this first, so that a receiver that does not read cannot hold
+    /// back the end of its connection.
+    fn check_over(&mut self, cx: &mut Context<'_>) -> Result<(), StreamError> {
+        if self.poll_over(cx) {
+            return Err(anyerr!("the relay ended this connection"));
+        }
+        Ok(())
+    }
+
+    fn may_send(&self, frame: &[u8]) -> bool {
+        // Types 4 and 5 carry packets for the endpoint in the next 32 bytes.
+        let Some(only) = &self.only else { return true };
+        !matches!(frame.first(), Some(4 | 5)) || frame.get(1..33) == Some(only.as_bytes())
+    }
+}
+
+impl Stream for Link {
+    type Item = Result<Bytes, StreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.poll_over(cx) {
+            return Poll::Ready(None);
+        }
+        loop {
+            return Poll::Ready(match ready!(Pin::new(&mut self.socket).poll_next(cx)) {
+                Some(Ok(Message::Binary(frame))) if self.may_send(&frame) => Some(Ok(frame)),
+                Some(Ok(Message::Close(_))) | None => None,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => Some(Err(AnyError::from_std(error))),
+            });
+        }
+    }
+}
+
+impl Sink<Bytes> for Link {
+    type Error = StreamError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        self.check_over(cx)?;
+        if let Some(wait) = &mut self.wait {
+            ready!(wait.as_mut().poll(cx));
+            self.wait = None;
+        }
+        Pin::new(&mut self.socket)
+            .poll_ready(cx)
+            .map_err(AnyError::from_std)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, frame: Bytes) -> Result<(), StreamError> {
+        // This frame goes out now. What it owes delays the next one of this connection.
+        let until = (self.egress.iter().flatten())
+            .filter_map(|bucket| bucket.lock().unwrap().charge(frame.len()))
+            .max();
+        self.wait = until.map(|until| Box::pin(sleep_until(until)));
+        Pin::new(&mut self.socket)
+            .start_send(Message::Binary(frame))
+            .map_err(AnyError::from_std)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        self.check_over(cx)?;
+        Pin::new(&mut self.socket)
+            .poll_flush(cx)
+            .map_err(AnyError::from_std)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        Pin::new(&mut self.socket)
+            .poll_close(cx)
+            .map_err(AnyError::from_std)
+    }
+}
+
+// axum does not give access to the TLS session, so a login takes one more round trip.
+impl ExportKeyingMaterial for Link {
+    fn export_keying_material<T: AsMut<[u8]>>(
+        &self,
+        _: T,
+        _: &[u8],
+        _: Option<&[u8]>,
+    ) -> Option<T> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sei_relay_grant::{SigningKey, device_grant};
+    use tokio::time::advance;
+
+    /// Through a socket this would take ten minutes.
+    #[tokio::test(start_paused = true)]
+    async fn devices_may_wait_ten_minutes_for_their_space() {
+        let key = |byte| SigningKey::from_bytes(&[byte; 32]);
+        let id = |byte| EndpointId::from_bytes(&key(byte).verifying_key().to_bytes()).unwrap();
+        let (space, device) = (id(1), id(2));
+        let grant = device_grant(&key(1), device.as_bytes());
+        let urls = RelayUrls::new(["https://relay.example".parse().unwrap()]).unwrap();
+        let relay = Relay::new(urls, vec![], HashSet::new(), 0, Sources::new(0, 0, 0));
+        let admit = || relay.admit(device, Some(&grant));
+
+        assert_eq!(
+            admit().err(),
+            Some(SpaceOffline),
+            "before the Space has been here"
+        );
+        let online = relay.admit(space, None).unwrap();
+        advance(2 * AWAY).await;
+        relay.sweep();
+        assert!(admit().is_ok(), "while the Space is here");
+        drop(online);
+        advance(Duration::from_secs(599)).await;
+        relay.sweep();
+        let waiting = admit().unwrap();
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(admit().err(), Some(SpaceOffline));
+        assert!(!waiting.space.closed.is_cancelled());
+        relay.sweep();
+        assert!(
+            waiting.space.closed.is_cancelled(),
+            "whoever waited is sent off"
+        );
+    }
+}

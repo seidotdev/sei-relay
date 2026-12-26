@@ -13,3 +13,11 @@ Copyright 2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (https://www.apache.org/).
+
+---
+
+The part of crates/sei-relay/src/relay.rs that joins axum and iroh-relay is based on
+iroh-relay/tests/relay_axum.rs of iroh (https://github.com/n0-computer/iroh), used under the MIT
+License, whose text is the one in LICENSE:
+
+Copyright 2025 N0, INC.
