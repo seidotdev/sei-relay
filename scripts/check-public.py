@@ -50,10 +50,12 @@ WORD = re.compile(r"[A-Za-z][a-z]*[0-9]*|[0-9]+")
 SKIPPED = {"Cargo.lock", "LICENSE", "LICENSE-APACHE", "NOTICE", "check-public.py"}
 # What the header of a copied file must have.
 ORIGIN = {
-    "its original license": re.compile(r"Apache License, Version 2\.0"),
+    "its original license": re.compile(r"Apache License, Version 2\.0|MIT License"),
     "the full commit it comes from": re.compile(r"\b[0-9a-f]{40}\b"),
     "that it is modified": re.compile(r"\bmodified\b", re.IGNORECASE),
 }
+# A file of the repository, as NOTICE names it.
+OURS = re.compile(r"\bcrates/[\w./-]+\.\w+")
 
 
 def hashed(name: str) -> str:
@@ -84,10 +86,10 @@ def header(text: str) -> str:
     return "\n".join(lines)
 
 
-def missing_origin(top: str) -> list[str] | None:
+def missing_origin(top: str, in_notice: bool = False) -> list[str] | None:
     """What the header of a copied file does not say. None for a file of our own."""
     names = [what for _, what in found(top) if not LABELS.fullmatch(what)]
-    if not names and not ORIGIN["its original license"].search(top):
+    if not in_notice and not names and not ORIGIN["its original license"].search(top):
         return None
     return [what for what, pattern in ORIGIN.items() if not pattern.search(top)]
 
@@ -96,7 +98,7 @@ def package_problems(crate: Path):
     """What the package of a crate with a copied file does not have."""
     if tomllib.loads((crate / "Cargo.toml").read_text())["package"].get("license") != "MIT AND Apache-2.0":
         yield 'needs license = "MIT AND Apache-2.0"'
-    for name in ("LICENSE-APACHE", "NOTICE"):
+    for name in ("LICENSE", "LICENSE-APACHE", "NOTICE"):
         if not (crate / name).is_file():
             yield f"needs a link to {name}"
 
@@ -125,7 +127,13 @@ def main() -> int:
         del lines[line]
         assert missing_origin(header("\n".join(lines))), lines
     assert missing_origin(header("// Our own.\n\n// SampleRival")) is None
+    assert missing_origin("// Our own.", in_notice=True) == list(ORIGIN)
     bad = 0
+    in_notice = set(OURS.findall(Path("NOTICE").read_text()))
+    for path in sorted(in_notice):
+        if not Path(path).is_file():
+            print(f"NOTICE: there is no {path}")
+            bad += 1
     dependencies = used()
     crates_with_copies = set()
     # New files count too, so that it also works before a commit.
@@ -138,7 +146,7 @@ def main() -> int:
             continue
         in_code = path.endswith((".rs", "/Cargo.toml"))
         top = header(text)
-        missing = missing_origin(top)
+        missing = missing_origin(top, path in in_notice)
         for what in missing or []:
             print(f"{path}: a copied file, but its header does not say {what}")
             bad += 1

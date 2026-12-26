@@ -41,7 +41,8 @@ without a blank line in between:
  * Modified by Sei.
 ```
 
-A crate with a copied file has `license = "MIT AND Apache-2.0"` and links `NOTICE` and
+A file that `NOTICE` names has these lines too, also when it is under the MIT License.
+A crate with a copied file has `license = "MIT AND Apache-2.0"` and links `NOTICE`, `LICENSE` and
 `LICENSE-APACHE` into its own directory, so that its package holds them. Copy what applies from the
 `NOTICE` of the other project into ours.
 

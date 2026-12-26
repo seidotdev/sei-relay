@@ -148,4 +148,13 @@ status 429 behind a proxy.
 | `sei_relay_relayed_bytes_total` | Packets passed on, without headers |
 | `sei_relay_dropped_packets_total` | Packets for a receiver that was too slow |
 | `sei_relay_block_list_age_seconds` | Since the last good answer, also when that was before a restart |
-| `sei_relay_refused_total{reason="…"}` | By reason |
+| `sei_relay_refused_total{reason="…"}` | By reason: the words above, and those below |
+
+These end a connection before anybody has logged in, so a client does not get them as a word:
+
+| Reason in the totals | |
+|---|---|
+| `wrong-key-or-url` | The client heard `signature invalid`: the login is for another address, or by another key |
+| `login-failed` | It ended or made no sense before the login was complete |
+| `old-protocol` | A client that knows only older versions of the protocol. It gets the HTTP status 400 |
+| `too-many-connections` | Beyond a limit for its source address |

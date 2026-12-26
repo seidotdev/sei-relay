@@ -1,8 +1,14 @@
+/*
+ * Copyright 2025 N0, INC.
+ * The part that joins axum and iroh-relay is used under the MIT License, see NOTICE and LICENSE.
+ * Source: https://github.com/n0-computer/iroh/blob/21eba9a79aacee3542db5ca2e820c8414e36f26f/iroh-relay/tests/relay_axum.rs
+ * Modified by Sei.
+ */
+
 //! Who gets in, whom they reach, and how fast.
 //!
 //! Every Space has a table of connections of its own, so that a device reaches the Space that
-//! vouched for it and nobody else. The part that joins axum and iroh-relay started from an example
-//! of iroh-relay, see NOTICE.
+//! vouched for it and nobody else.
 
 use crate::{
     limits::{Bucket, SharedBucket, Slot, Sources, lock},
@@ -149,7 +155,8 @@ const REFUSALS: [Refusal; 11] = [
 ];
 
 impl Refusal {
-    /// `docs/interfaces.md` promises these to clients.
+    /// `docs/interfaces.md` promises these: to clients those up to `month-used-up`, and all of them
+    /// as reasons in the totals.
     fn code(self) -> &'static str {
         match self {
             BadGrant => "bad-grant",
