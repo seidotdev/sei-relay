@@ -137,6 +137,20 @@ async fn a_device_reaches_its_own_space_and_nobody_else() {
     assert_eq!(receive(&mut sibling).await, None);
     drop((a, b, device, sibling));
 
+    // The number of a frame's type may be written longer than it has to be. That is no way around.
+    let mut a = raw(&url, key(1), Some(&certificate(1, 1))).await.unwrap();
+    let mut sibling = raw(&url, key(12), Some(&device_of(1, 12))).await.unwrap();
+    let mut socket = frames(&url, key(11), &device_of(1, 11)).await;
+    for kind in [&[4][..], &[0x40, 4], &[0x80, 0, 0, 4]] {
+        let frame = [kind, id(12).as_bytes(), &[0], b"another device"].concat();
+        socket.send(Message::binary(frame)).await.unwrap();
+        assert_eq!(receive(&mut sibling).await, None, "{kind:?}");
+    }
+    let frame = [&[4], &id(1).as_bytes()[..], &[0], b"mine"].concat();
+    socket.send(Message::binary(frame)).await.unwrap();
+    assert_eq!(receive(&mut a).await, Some((id(11), b"mine".to_vec())));
+    drop((a, sibling, socket));
+
     let here = |grant| Net {
         relay_only: false,
         ..over(&url, Some(grant))

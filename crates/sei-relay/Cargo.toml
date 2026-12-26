@@ -30,6 +30,7 @@ tokio-util = "0.7"
 [dev-dependencies]
 # With what the tests of the sign-in service need: one test here runs that too.
 axum = { version = "0.8.9", default-features = false, features = ["form", "json", "query"] }
+blake3 = { version = "1", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }
 futures-util = "0.3"
 iroh = { version = "=1.7.0", default-features = false, features = ["portmapper", "tls-ring-ml-kem"] }

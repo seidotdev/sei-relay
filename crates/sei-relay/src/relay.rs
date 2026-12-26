@@ -497,9 +497,14 @@ impl Link {
     }
 
     fn may_send(&self, frame: &[u8]) -> bool {
-        // Types 4 and 5 carry packets for the endpoint in the next 32 bytes.
         let Some(only) = &self.only else { return true };
-        !matches!(frame.first(), Some(4 | 5)) || frame.get(1..33) == Some(only.as_bytes())
+        // The type is a QUIC varint. From 0x40 on its first byte starts a longer form, which hides
+        // the type and moves what follows. No client needs that.
+        match frame.first() {
+            // Packets for the endpoint in the next 32 bytes.
+            Some(4 | 5) => frame.get(1..33) == Some(only.as_bytes()),
+            kind => kind.is_some_and(|kind| *kind < 0x40),
+        }
     }
 }
 

@@ -22,8 +22,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    net::TcpStream,
     process::{Child, Command},
     time::timeout,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
 };
 
 pub const ALPN: &[u8] = b"test/1";
@@ -200,6 +205,32 @@ pub async fn raw(url: &RelayUrl, key: SecretKey, grant: Option<&str>) -> Result<
     connected.map_err(|error| format!("{error:#}"))
 }
 
+/// The same with nothing in between: what is sent and received here are the frames themselves.
+pub async fn frames(
+    url: &RelayUrl,
+    key: SecretKey,
+    grant: &str,
+) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let mut request = format!("{url}relay?token={grant}")
+        .replace("http", "ws")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        ProtocolVersion::V3.to_str().parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let challenge = socket.next().await.unwrap().unwrap().into_data();
+    let mut signed = blake3::Hasher::new_derive_key("iroh-relay handshake v3 challenge signature");
+    signed.update(&challenge[1..]).update(url.as_str().as_bytes());
+    let signature = key.sign(signed.finalize().as_bytes()).to_bytes();
+    let answer = [&[1], &key.public().as_bytes()[..], &[64], &signature].concat();
+    socket.send(Message::binary(answer)).await.unwrap();
+    let confirmed = socket.next().await.unwrap().unwrap().into_data();
+    assert_eq!(confirmed[..], [2]);
+    socket
+}
+
 pub async fn send(from: &mut Client, to: EndpointId, data: &[u8]) {
     let datagrams = Datagrams::from(data);
     from.send(ClientToRelayMsg::Datagrams {
@@ -368,7 +399,7 @@ pub fn get(path: &str) -> String {
 /// Sends a request and reads until the relay ends the connection.
 pub async fn http(addr: &str, request: &str) -> String {
     use tokio::io::AsyncWriteExt;
-    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
     tcp.write_all(request.as_bytes()).await.ok();
     let mut answer = vec![];
     timeout(secs(15), tcp.read_to_end(&mut answer))
