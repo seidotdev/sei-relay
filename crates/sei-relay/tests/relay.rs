@@ -6,6 +6,7 @@ use common::*;
 use futures_util::{SinkExt, StreamExt};
 use iroh::RelayUrl;
 use iroh_relay::{
+    protos::relay::ClientToRelayMsg,
     quic::QuicClient,
     tls::{CaTlsConfig, default_provider},
 };
@@ -18,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 fn version() -> axum::http::HeaderValue {
@@ -296,6 +297,62 @@ async fn one_source_address_cannot_use_up_the_relay() {
     let sent = relay.total("sei_relay_relayed_bytes_total").await - sent;
     let rate = sent as f64 / start.elapsed().as_secs_f64();
     assert!((262_144.0..576_716.0).contains(&rate), "{rate} B/s");
+}
+
+/// Every way to make the relay answer costs something: it has to count, or to end.
+#[tokio::test]
+async fn small_answers_count_too() {
+    // One connection gets 20,000 bytes at once and 20,000 a second.
+    let (relay, url) = plain(&["--ip-egress", "20000"]).await;
+    let addr = url.as_str()[7..].trim_end_matches('/').to_owned();
+    // Before anybody has logged in: one answer for each connection, whatever was asked.
+    for path in ["/healthz", "/ping", "/relay", "/nothing"] {
+        let twice = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").repeat(2);
+        let answers = http(&addr, &twice).await;
+        assert_eq!(answers.matches("HTTP/1.1 ").count(), 1, "{path}: {answers}");
+    }
+
+    // An answer has 9 bytes, and never less than 60 around them on the way.
+    let mut space = raw(&url, key(1), None).await.unwrap();
+    let mut answers = 0;
+    let start = Instant::now();
+    while start.elapsed() < secs(3) {
+        let ask = async {
+            for _ in 0..20 {
+                space.send(ClientToRelayMsg::Ping([7; 8])).await.unwrap();
+            }
+            for _ in 0..20 {
+                space.next().await.unwrap().unwrap();
+                answers += 1;
+            }
+        };
+        timeout(secs(3).saturating_sub(start.elapsed()), ask)
+            .await
+            .ok();
+    }
+    assert!((200..80_000 / 69).contains(&answers), "{answers} answers");
+    drop(space);
+    sleep(secs(4)).await;
+
+    // The same for a ping of the WebSocket. A browser may send one when its network changes.
+    let mut request = format!("{url}relay")
+        .replace("http", "ws")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("sec-websocket-protocol", version());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut answers = 0;
+    while answers < 2000 && socket.send(Message::Ping(vec![7; 125].into())).await.is_ok() {
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_pong() {
+                answers += 1;
+                break;
+            }
+        }
+    }
+    assert!((1..200).contains(&answers), "{answers} answers");
+    drop(relay);
 }
 
 /// Your own relay: no account, only your Spaces, and one device at home and one outside.

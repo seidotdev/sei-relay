@@ -45,6 +45,10 @@ const AWAY: Duration = Duration::from_secs(10 * 60);
 /// and take memory for receivers that do not read.
 const QUEUE: usize = 16;
 
+/// What goes around every frame on the way: 4 bytes of WebSocket, 22 of TLS and 86 of TCP, IPv6 and
+/// Ethernet. Without it, answers of a few bytes could take many times what an account may have.
+const AROUND: usize = 112;
+
 /// How long a write may take. That includes the wait for the allowance of the account, which all
 /// its connections share: too short, and many busy devices would cut each other off.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -484,6 +488,14 @@ impl Link {
         Ok(())
     }
 
+    /// A frame of `bytes` goes out now. What it owes delays the next one of this connection.
+    fn charge(&mut self, bytes: usize) {
+        let until = (self.egress.iter().flatten())
+            .filter_map(|bucket| lock(bucket).charge(bytes + AROUND))
+            .max();
+        self.wait = until.map(|until| Box::pin(sleep_until(until)));
+    }
+
     fn may_send(&self, frame: &[u8]) -> bool {
         // Types 4 and 5 carry packets for the endpoint in the next 32 bytes.
         let Some(only) = &self.only else { return true };
@@ -501,6 +513,15 @@ impl Stream for Link {
         loop {
             return Poll::Ready(match ready!(Pin::new(&mut self.socket).poll_next(cx)) {
                 Some(Ok(Message::Binary(frame))) if self.may_send(&frame) => Some(Ok(frame)),
+                // It is answered inside the WebSocket, which waits for no allowance. A browser may
+                // send one when its network changes. Whoever sends more than its share is done.
+                Some(Ok(Message::Ping(data))) => {
+                    self.charge(data.len());
+                    if self.wait.is_none() {
+                        continue;
+                    }
+                    None
+                }
                 Some(Ok(Message::Close(_))) | None => None,
                 Some(Ok(_)) => continue,
                 Some(Err(error)) => Some(Err(AnyError::from_std(error))),
@@ -524,11 +545,7 @@ impl Sink<Bytes> for Link {
     }
 
     fn start_send(mut self: Pin<&mut Self>, frame: Bytes) -> Result<(), StreamError> {
-        // This frame goes out now. What it owes delays the next one of this connection.
-        let until = (self.egress.iter().flatten())
-            .filter_map(|bucket| lock(bucket).charge(frame.len()))
-            .max();
-        self.wait = until.map(|until| Box::pin(sleep_until(until)));
+        self.charge(frame.len());
         Pin::new(&mut self.socket)
             .start_send(Message::Binary(frame))
             .map_err(AnyError::from_std)

@@ -35,7 +35,11 @@ use axum::{
         ConnectInfo, FromRequestParts, Request, State, connect_info::Connected,
         ws::WebSocketUpgrade,
     },
-    http::{HeaderMap, StatusCode, header::ACCESS_CONTROL_ALLOW_ORIGIN},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION},
+    },
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::get,
     serve::IncomingStream,
@@ -357,6 +361,7 @@ async fn serve_listener(listener: TcpListener, tls: Option<TlsAcceptor>, app: Ap
             get(|| async { [(ACCESS_CONTROL_ALLOW_ORIGIN, "*")] }),
         )
         .route("/healthz", get(|| async { "ok" }))
+        .layer(map_response(once))
         .with_state(app.clone())
         .into_make_service_with_connect_info::<Peer>();
     let mut tasks = JoinSet::new();
@@ -494,6 +499,16 @@ impl AsyncWrite for Timed {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
+}
+
+/// One answer for each connection. Nothing else limits what is sent before a login, and the number
+/// of connections is limited.
+async fn once(mut response: Response) -> Response {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let close = HeaderValue::from_static("close");
+        response.headers_mut().insert(CONNECTION, close);
+    }
+    response
 }
 
 /// The address of who is behind a proxy: the last one, because the proxy added that itself.

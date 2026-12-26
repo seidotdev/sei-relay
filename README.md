@@ -87,13 +87,16 @@ The numbers are for a small computer (12 GB of memory) that may send 10 TB a mon
 about 30 Mbit/s on average, so traffic runs out long before anything else: on two processors the
 relay passed on between 0.8 and 7 Gbit/s with TLS.
 
-- **One account.** 524,288 bytes/s × 2,678,400 s (31 days) = 1.40 TB, 16% of the month. So one account
-  cannot use it up, but seven that never stop can. That is what the line for the month is for. An
+- **What counts.** Every frame, and 112 bytes for what is around it: 4 of WebSocket, 22 of TLS and 86
+  of TCP, IPv6 and Ethernet. A large frame takes several packets, and their headers come on top: at
+  most 6%. Before a login a connection gets one answer, so the limit for logins holds it.
+- **One account.** 524,288 bytes/s × 2,678,400 s (31 days) × 1.06 = 1.49 TB, 17% of the month. So one
+  account cannot use it up, but seven that never stop can. That is what the line for the month is for. An
   hour of steady work took about 38 MB, so four hours a day are 4.7 GB a month, 300 times less than
   the limit. While an account is at its limit, its own small requests take about 0.25 s, and
   those of others take 3 ms.
-- **One address.** Four times that, because a home or an office shares one: 2,097,152 × 2,678,400 =
-  5.6 TB, 62% of the month. Many accounts at one address cannot use it up either.
+- **One address.** Four times that, because a home or an office shares one: 2,097,152 × 2,678,400
+  × 1.06 = 6.0 TB, 66% of the month. Many accounts at one address cannot use it up either.
 - **Logins.** A refused login sends about 8 KB, most of it the certificates. 10/s × 8 KB ×
   2,678,400 s = 214 GB, 2.4% of the month. Two processors refuse about 2,300 a second. An office with
   300 devices is back at once after a restart.
