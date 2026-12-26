@@ -222,7 +222,9 @@ pub async fn frames(
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let challenge = socket.next().await.unwrap().unwrap().into_data();
     let mut signed = blake3::Hasher::new_derive_key("iroh-relay handshake v3 challenge signature");
-    signed.update(&challenge[1..]).update(url.as_str().as_bytes());
+    signed
+        .update(&challenge[1..])
+        .update(url.as_str().as_bytes());
     let signature = key.sign(signed.finalize().as_bytes()).to_bytes();
     let answer = [&[1], &key.public().as_bytes()[..], &[64], &signature].concat();
     socket.send(Message::binary(answer)).await.unwrap();

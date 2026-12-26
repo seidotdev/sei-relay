@@ -357,7 +357,12 @@ async fn small_answers_count_too() {
     headers.insert("sec-websocket-protocol", version());
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let mut answers = 0;
-    while answers < 2000 && socket.send(Message::Ping(vec![7; 125].into())).await.is_ok() {
+    while answers < 2000
+        && socket
+            .send(Message::Ping(vec![7; 125].into()))
+            .await
+            .is_ok()
+    {
         while let Some(Ok(message)) = socket.next().await {
             if message.is_pong() {
                 answers += 1;
