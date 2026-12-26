@@ -18,6 +18,9 @@ unsafe_code = "forbid"
 
 [profile.release]
 strip = true
+# As WebAssembly it needs sections that this would remove. Its own build makes it small.
+[profile.release.package.sei-sign-in]
+strip = false
 
 # The tests check tens of thousands of signatures.
 [profile.dev.package.curve25519-dalek]

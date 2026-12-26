@@ -16,6 +16,11 @@ clients and the user guide for relays.
 - **`sei-relay` builds on parts of `iroh-relay` that may change in any release**, so its version is
   exact. Before you raise it, compare `iroh-relay/tests/relay_axum.rs`, the numbers of the frame types
   that `Link::may_send` reads, and what a connection does after its stream ends.
+- **The sign-in service keeps four facts about an account.** Anything else ends by itself, and in the
+  tables it is an HMAC wherever that is enough. How a digest is made is a promise too: change it, and
+  nobody finds their account again, and blocked people can come back.
+- **Only the tables decide what is on the block list.** Every account that is blocked or deleted gets
+  there by a trigger. Keep it so.
 - **A relay learns as little as it can.** Never log an address, an endpoint, a URL or a grant. Log
   totals.
 
@@ -49,9 +54,13 @@ python3 scripts/check-public.py
 bash scripts/check-dependencies.sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+npm ci --ignore-scripts --prefix crates/sei-sign-in
 cargo test --locked --workspace
 cargo build --locked -p sei-relay-grant --target wasm32-unknown-unknown
 ```
 
-Test what can break at a real boundary: grants, admission, limits. Do not weaken a test to make it
+The version of `worker` in `crates/sei-sign-in/Cargo.toml` and that of `worker-build` in its
+`wrangler.toml` must be the same.
+
+Test what can break at a real boundary: grants, admission, limits, signing in. Do not weaken a test to make it
 pass.

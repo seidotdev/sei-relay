@@ -1,8 +1,101 @@
 # What others rely on
 
+## Signing in
+
+This is how a Space gets the certificate that the official relay wants. The sign-in service is at
+`https://id.sei.dev`. A Space asks for a code and shows it to its owner. The owner enters the code on
+that website in any browser, and the Space collects its certificate. It needs no browser of its own.
+
+Both requests are `POST` with a JSON body of at most 4096 bytes. All keys, numbers and signatures
+are lower-case hexadecimal digits.
+
+| Field | |
+|---|---|
+| `space` | The endpoint of the Space, 32 bytes |
+| `login` | 16 random bytes. New ones for every new request for a code. The same ones to collect |
+| `time` | Seconds since 1970, as a number. Only to ask for a code |
+| `signature` | Ed25519 by the key of the Space, 64 bytes, over the bytes below |
+
+What is signed is the purpose in ASCII, one zero byte, and then the rest with nothing in between:
+
+```text
+to ask for a code   sei-relay-login-request-v1  00  login (16 bytes)  time (8 bytes, big-endian)  service
+to collect          sei-relay-login-collect-v1  00  login (16 bytes)  service
+```
+
+`service` is `https://id.sei.dev` in ASCII: the address of the service that is asked, without a slash
+at the end. So nobody can use at one service what a Space signed for another.
+
+### 1. Ask for a code
+
+```text
+POST https://id.sei.dev/v1/login
+{"space": "29ac…", "login": "6061…", "time": 1800000000, "signature": "4af4…"}
+
+200 OK
+{"code": "BCDF-GHJK", "expires_in": 600, "interval": 5}
+```
+
+Show the owner three things, and tell them to go on only on a page that shows the same ones:
+
+- the address `https://id.sei.dev`. Never put the code into an address: whoever sent the owner
+  such a link could make them confirm the Space of somebody else;
+- the code, as it is here;
+- the fingerprint: `space` in groups of four digits, separated by spaces.
+
+### 2. Collect the certificate
+
+Ask every `interval` seconds, until there is an answer or `expires_in` seconds are over:
+
+```text
+POST https://id.sei.dev/v1/certificate
+{"space": "29ac…", "login": "6061…", "signature": "f011…"}
+
+202 Accepted                nobody has confirmed the code yet: ask again
+{"waiting": true}
+
+200 OK                      done
+{"certificate": "AQeg…"}
+```
+
+`certificate` is the text that the Space shows to the relay. It never ends, so keep it. When this
+answer gets lost, ask again: until the code expires, the answer stays the same. To leave the official
+relay, delete the certificate. That needs no request.
+
+### When it does not work
+
+The body is then `{"error": "…"}`. Look at the word. When a request gets no answer, or the status is
+500 or more, `/v1/certificate` can be asked again after `interval`. For a new code, start again with
+a new `login`.
+
+| Status | `error` | What to do |
+|---|---|---|
+| 401 | `wrong-clock` | The clock of the computer is wrong by five minutes or more. Say so |
+| 429 | `too-many` | More than 20 codes in ten minutes from one address. Say that it takes ten minutes |
+| 403 | `blocked` | The account is blocked. Stop, and say so |
+| 404 | `unknown` | The code has expired, or the account was deleted meanwhile. Start again |
+| 409 | `used` | This `login` was used before. Start again with a new one |
+| 400, 401, 413 | `bad-request`, `bad-signature` | An error in the program that asks |
+| 500 | `failed` | An error in the service |
+
+New words may be added. A program that does not know one should stop and show it.
+
+An example for a test, with the key `202122…3f` of a Space (32 bytes that count up), the login
+`606162…6f` and the time 1800000000:
+
+```text
+space            29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7
+to ask           4af4094b852a18e13e8e7aa1d1823967e6ec3302fce46eae0249df4449add958
+                 aa613f9027f842f3a7503ccf3b745084a325503cc0069b497ba7c91f54fca802
+to collect       f011055789cd6e19e8dad24dbfa26d8e48b61bf2031d47f2b85bae5c498c89cc
+                 f013f240dbc47b485e12da0f06322d1841e36e1be85e980edb922b4b4fe1750d
+```
+
 ## Block list
 
-The relay asks `--block-list` for new entries when it starts and then every minute.
+The relay asks `--block-list` for new entries when it starts and then every minute. The sign-in
+service has its list at `https://id.sei.dev/v1/blocked`. Anybody may read it: it has only random
+numbers.
 
 ```text
 GET <URL>?after=41

@@ -17,6 +17,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: bash scripts/check-dependencies.sh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # The tests of the sign-in service run it as Cloudflare does.
+      - run: npm ci --ignore-scripts --prefix crates/sei-sign-in
       - run: cargo test --locked --workspace
       # The sign-in service runs as WebAssembly.
       - run: cargo build --locked -p sei-relay-grant --target wasm32-unknown-unknown

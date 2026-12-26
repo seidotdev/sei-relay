@@ -1,0 +1,58 @@
+# The sign-in service of the official relay. README.md says how to set it up.
+name = "sei-sign-in"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+
+# Only under its own name: cookies and redirects belong to that.
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "id.sei.dev", custom_domain = true }]
+
+[build]
+command = "cargo install --quiet --locked worker-build@0.10.0 && worker-build --release"
+watch_dir = "src"
+
+# Off, because a log of requests would hold addresses and the codes in URLs. The number of requests
+# and errors is counted without it.
+[observability]
+enabled = false
+[observability.issues]
+enabled = false
+
+# Removes what has expired.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sei-sign-in"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+ORIGIN = "https://id.sei.dev"
+PRIVACY_URL = "https://sei.dev/privacy"
+GOOGLE_CLIENT_ID = ""
+GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GITHUB_CLIENT_ID = ""
+GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+GITHUB_USER_URL = "https://api.github.com/user"
+APPLE_CLIENT_ID = ""
+APPLE_TEAM_ID = ""
+APPLE_KEY_ID = ""
+APPLE_AUTHORIZE_URL = "https://appleid.apple.com/auth/authorize"
+APPLE_TOKEN_URL = "https://appleid.apple.com/auth/token"
+MAIL_URL = ""
+MAIL_FROM = ""
+
+[secrets]
+required = [
+  "CERTIFICATE_KEY",
+  "DIGEST_KEY",
+  "SESSION_KEY",
+  "GOOGLE_CLIENT_SECRET",
+  "GITHUB_CLIENT_SECRET",
+  "APPLE_PRIVATE_KEY",
+  "MAIL_TOKEN",
+]

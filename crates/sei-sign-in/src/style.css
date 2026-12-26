@@ -1,0 +1,19 @@
+:root { color-scheme: light dark; --line: #8886; --main: #1f6f5c; --bad: #b3261e; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 1rem/1.5 system-ui, sans-serif; }
+main { max-width: 27rem; margin: 0 auto; padding: 3rem 1.25rem; }
+h1 { margin: 0 0 1rem; font-size: 1.6rem; line-height: 1.2; }
+nav { display: grid; gap: .6rem; margin: 1.5rem 0; }
+label, dt { display: block; margin-top: 1rem; font-weight: 600; }
+input, button, .button { width: 100%; min-height: 2.75rem; margin-top: .4rem; padding: .5rem .8rem;
+  border: 1px solid var(--line); border-radius: .5rem; font: inherit; }
+button { margin-top: .75rem; border-color: transparent; background: var(--main); color: #fff; cursor: pointer; }
+button.danger { background: var(--bad); }
+.button { margin: 0; color: inherit; text-align: center; text-decoration: none; }
+button.link { width: auto; min-height: 0; margin: 0 0 0 1rem; padding: 0; background: none;
+  color: inherit; text-decoration: underline; }
+:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+dd { margin: .2rem 0 0; }
+.code { font: 600 1.4rem/1.5 ui-monospace, monospace; letter-spacing: .08em; }
+.fingerprint { font-family: ui-monospace, monospace; word-spacing: .2em; }
+.small { font-size: .875rem; }

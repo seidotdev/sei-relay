@@ -10,9 +10,10 @@ official one.
 | Crate | What it does |
 |---|---|
 | [`sei-relay`](crates/sei-relay/src/main.rs) | The relay. You can run one of your own. It is the same program as the official one, and it needs no Sei account |
+| [`sei-sign-in`](crates/sei-sign-in/src/lib.rs) | The sign-in service of the official relay. A relay of your own does not need it |
 | [`sei-relay-grant`](crates/sei-relay-grant/src/lib.rs) | Makes and checks the signed texts that a relay lets a Space and its devices in with. Its documentation has the exact format |
 
-The sign-in service is not here yet, and nothing is released yet: build it yourself, as below.
+Nothing is released yet: build it yourself, as below.
 
 ## Run your own
 
@@ -106,11 +107,79 @@ relay passed on between 0.8 and 7 Gbit/s with TLS.
 The total of the month is in `month.json` in the directory of `--state`. When that is lost, stop the
 relay, set `bytes` to what your provider shows, and start it again.
 
+## The sign-in service
+
+It is a Cloudflare Worker with a D1 database, and it serves the official relay at `id.sei.dev`. An
+owner signs in once for each Space. The Space then gets a certificate that the relay checks by
+itself, so the relay goes on when this service does not.
+
+It keeps four facts about an account: a random number, a digest of who signed in, when the account
+began, and when it was blocked. It has no log. [The privacy policy](docs/privacy-policy-draft.md) is
+a draft.
+
+### Set it up
+
+1. Register an application at each provider. Ask for no scope beyond what is here, and give exactly
+   this address:
+
+   | Where | Address to return to | Goes to `[vars]` | Secret |
+   |---|---|---|---|
+   | Google: OAuth client, web application, scope `openid` | `https://id.sei.dev/callback/google` | `GOOGLE_CLIENT_ID` | `GOOGLE_CLIENT_SECRET` |
+   | GitHub: OAuth app, no scope | `https://id.sei.dev/callback/github` | `GITHUB_CLIENT_ID` | `GITHUB_CLIENT_SECRET` |
+   | Apple: Services ID, and a key for Sign in with Apple | `https://id.sei.dev/callback/apple` | `APPLE_CLIENT_ID` (the Services ID), `APPLE_TEAM_ID`, `APPLE_KEY_ID` | `APPLE_PRIVATE_KEY` (the text of the `.p8` file) |
+   | A mail service | none | `MAIL_URL`, `MAIL_FROM` | `MAIL_TOKEN` |
+
+   The mail service gets `POST MAIL_URL` with `Authorization: Bearer <MAIL_TOKEN>` and the JSON
+   `{"from", "to", "subject", "text"}`. Turn off its archive of messages and its tracking.
+
+2. Make three keys, and keep them where you keep passwords.
+
+   | Secret | Value | If you lose it | If somebody else has it |
+   |---|---|---|---|
+   | `CERTIFICATE_KEY` | `1:` and `openssl rand -hex 32` | Make another with number 2, and give relays both public keys | They can make certificates. Take this key from the relays: then everybody must sign in again |
+   | `DIGEST_KEY` | `1:` and `openssl rand -hex 32` | Nobody finds their account again, and who is blocked can come back. **There is no way to repair that** | With a copy of the database they can test whether a certain address has an account |
+   | `SESSION_KEY` | `openssl rand -hex 32` | Make another. Who is signing in at that moment starts again | The same |
+
+3. In `crates/sei-sign-in`:
+
+   ```sh
+   npm ci --ignore-scripts
+   npx wrangler d1 create sei-sign-in     # put its number into wrangler.toml
+   npx wrangler d1 migrations apply sei-sign-in --remote
+   npx wrangler deploy --secrets-file <FILE>   # NAME=VALUE for each secret; delete it afterwards
+   ```
+
+4. Give the relay the public key, with the same number in front, and the list:
+   `--account-key 1:<PUBLIC> --block-list https://id.sei.dev/v1/blocked`. This prints `<PUBLIC>`:
+
+   ```sh
+   (printf 302e020100300506032b657004220420; printf %s "$SEED") | xxd -r -p |
+     openssl pkey -inform DER -pubout -outform DER | tail -c 32 | xxd -p -c 32
+   ```
+
+### Run it
+
+- **Block an account.** The relay ends its connections in about a minute. It cannot be taken back.
+
+  ```sh
+  npx wrangler d1 execute sei-sign-in --remote --command \
+    "UPDATE accounts SET blocked_at = unixepoch() WHERE account = '<32 DIGITS>'"
+  ```
+
+- **After you restore the database** to an earlier time, block again who was blocked since, and move
+  the numbers of the block list on. Relays skip a number that they have seen already:
+  `UPDATE sqlite_sequence SET seq = seq + 100000 WHERE name = 'blocked'`.
+- **Do not keep the output of `wrangler tail`.** It has addresses and codes. The service itself logs
+  only that something failed.
+
 ## Build and test
 
-You need Rust 1.91 or newer.
+You need Rust 1.91 or newer. The tests of the sign-in service run the real Worker on your computer,
+with made-up providers. They need Node.js 22.19 or newer too, and no account anywhere.
 
 ```sh
+rustup target add wasm32-unknown-unknown
+npm ci --ignore-scripts --prefix crates/sei-sign-in
 cargo test --workspace
 ```
 
