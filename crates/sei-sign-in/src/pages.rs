@@ -146,7 +146,8 @@ async fn waiting(app: &App, digest: &str, form: &Form) -> Answer<(String, String
         .await?;
     let code = typed(&form.get("code")).ok_or(NO_SUCH_CODE)?;
     let space = store.space(&code, now).await?.ok_or(NO_SUCH_CODE)?;
-    store.forget_count("code-account", digest).await?;
+    // Only this try. Whoever tries codes has right ones too: those of their own computer.
+    store.uncount("code-account", digest).await?;
     Ok((code, space))
 }
 
@@ -183,7 +184,9 @@ async fn send_mail_code(app: &App, form: &Form) -> Answer {
     ];
     let url = app.var("MAIL_URL")?;
     send(Method::Post, &url, &headers, Some(message.to_string())).await?;
-    let data = [&id, digest(app, "email", &address)?.as_bytes()].concat();
+    // The address itself, which whoever asks has typed. Its digest is for who has proved that the
+    // address is theirs.
+    let data = [&id, address.as_bytes()].concat();
     let sealed = seal(&app.session_key, "mail", app.now + CODE_SECONDS, &data);
     set_cookie(redirect("/email")?, "mail", &sealed, CODE_SECONDS)
 }
@@ -191,7 +194,7 @@ async fn send_mail_code(app: &App, form: &Form) -> Answer {
 async fn check_mail_code(app: &App, form: &Form) -> Answer {
     let data = open(&app.session_key, "mail", app.now, cookie(app, "mail"));
     let data = data.ok_or(WRONG_MAIL_CODE)?;
-    let (id, digest) = data.split_first_chunk::<16>().ok_or(WRONG_MAIL_CODE)?;
+    let (id, address) = data.split_first_chunk::<16>().ok_or(WRONG_MAIL_CODE)?;
     let name = HEXLOWER.encode(id);
     app.store
         .count("mail-code", &name, TRIES, CODE_SECONDS, app.now)
@@ -205,7 +208,7 @@ async fn check_mail_code(app: &App, form: &Form) -> Answer {
         .store
         .count("mail-code-used", &name, 1, CODE_SECONDS, app.now);
     used.await.map_err(|_| WRONG_MAIL_CODE)?;
-    let digest = String::from_utf8_lossy(digest).into_owned();
+    let digest = digest(app, "email", &String::from_utf8_lossy(address))?;
     set_cookie(begin(app, digest).await?, "mail", "", 0)
 }
 

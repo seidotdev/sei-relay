@@ -38,7 +38,8 @@ We have no list of your Spaces and none of your devices.
 **What we keep for a short time.** While you sign in, for about 15 minutes: which Space waits for
 your confirmation, with your account once you have confirmed. For up to about an hour: how often
 somebody tried, under a digest of the source address, the mail address or the account. A cookie keeps
-you signed in for 15 minutes. It is only for signing in, and there are no others that follow you.
+you signed in for 15 minutes. If you choose mail, another one keeps your address in your browser for
+ten minutes, until you have entered the code. Cookies are only for signing in. None follows you.
 
 **Backups.** Our database can be set back to any moment of the last [7 or 30, by the plan at
 Cloudflare] days. For so long, what we deleted still exists in that history. We use it only after a

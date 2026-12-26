@@ -68,11 +68,16 @@ impl Store {
         counted.map(|_| ()).ok_or(TOO_MANY)
     }
 
-    pub async fn forget_count(&self, what: &str, whose: &str) -> Answer<()> {
+    /// Takes back one that was counted.
+    pub async fn uncount(&self, what: &str, whose: &str) -> Answer<()> {
         let name = self.hidden(what, whose);
-        query!(&self.db, "DELETE FROM counters WHERE name = ?1", name)?
-            .run()
-            .await?;
+        query!(
+            &self.db,
+            "UPDATE counters SET count = count - 1 WHERE name = ?1 AND count > 0",
+            name
+        )?
+        .run()
+        .await?;
         Ok(())
     }
 

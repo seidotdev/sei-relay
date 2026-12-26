@@ -178,6 +178,18 @@ async fn codes_cannot_be_found_by_trying() {
         .await
         .shows(429, "too many tries");
 
+    // A right code, which anybody gets from a computer of their own, does not give new tries.
+    let mut patient = service.browser();
+    patient.address = "192.0.2.3".into();
+    patient.sign_in("google", "8").await;
+    let own = Space::start(&service, 2).await;
+    for _ in 0..4 {
+        patient.post("/code", &wrong).await.shows(400, NO_SPACE);
+    }
+    patient.connect(&own).await.shows(200, "Done");
+    patient.post("/code", &wrong).await.shows(400, NO_SPACE);
+    patient.post("/code", &wrong).await.shows(429, "too many");
+
     // With many accounts at one address: 30 tries, 5 of them above.
     let mut address = service.browser();
     for user in 2..7 {
@@ -227,6 +239,12 @@ async fn a_code_by_mail_is_for_one_browser_and_a_few_tries() {
     let mut again = service.browser();
     let known = ask(&mut again, address).await;
     assert_eq!((first.status, first.text), (known.status, known.text));
+    // Nobody can learn how an address is stored by asking for a code for it.
+    let stored = service.sql("SELECT digest FROM accounts").await;
+    let stored = stored[0]["digest"].as_str().unwrap();
+    let cookie = again.cookies["__Host-mail"].as_bytes();
+    let cookie = data_encoding::BASE64URL_NOPAD.decode(cookie).unwrap();
+    assert!(!String::from_utf8_lossy(&cookie).contains(stored));
 
     // Used once, with everything that the browser had then.
     let mut before = again.clone();
