@@ -16,6 +16,9 @@ thiserror = "2"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[profile.release]
+strip = true
+
 # The tests check tens of thousands of signatures.
 [profile.dev.package.curve25519-dalek]
 opt-level = 3

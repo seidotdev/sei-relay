@@ -20,6 +20,7 @@ jobs:
       - run: cargo test --locked --workspace
       # The sign-in service runs as WebAssembly.
       - run: cargo build --locked -p sei-relay-grant --target wasm32-unknown-unknown
+      - run: docker build .
       # The oldest compiler that the crates name can build them.
       - run: |
           oldest=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
