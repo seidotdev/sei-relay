@@ -129,18 +129,8 @@ pub fn verify(
     now: u64,
     keys: &[(u8, VerifyingKey)],
 ) -> Result<Verified, Error> {
-    // Before anything is decoded: a stranger chose this text.
-    if grant.len() > MAX_LEN {
-        return Err(Error::TooLong);
-    }
-    let grant = BASE64URL_NOPAD
-        .decode(grant.as_bytes())
-        .map_err(|_| Error::Malformed)?;
-    let (&version, rest) = grant.split_first().ok_or(Error::Malformed)?;
-    if version != VERSION {
-        return Err(Error::UnknownVersion);
-    }
-    let (fields, signature) = rest.split_last_chunk().ok_or(Error::Malformed)?;
+    let grant = decode(grant)?;
+    let (fields, signature) = grant[1..].split_last_chunk().ok_or(Error::Malformed)?;
     // Strict: a plain check accepts signatures that anybody can make for some weak keys.
     let signed = |by: &VerifyingKey, purpose| {
         by.verify_strict(
@@ -186,6 +176,31 @@ pub fn verify(
             Ok(Verified::Provisional { space, expires_at })
         }
         _ => Err(Error::Malformed),
+    }
+}
+
+/// The Space that a certificate names, or `None` when it is no certificate. It says nothing about
+/// who signed it: a Space has no key for that, and looks only whether it got its own.
+pub fn space_of(certificate: &str) -> Option<[u8; 32]> {
+    let certificate = decode(certificate).ok()?;
+    let (fields, _) = certificate[1..].split_last_chunk::<64>()?;
+    let fields: &[u8; 49] = fields.try_into().ok()?;
+    fields.last_chunk().copied()
+}
+
+/// The bytes of a grant of the version that is known here.
+fn decode(grant: &str) -> Result<Vec<u8>, Error> {
+    // Before anything is decoded: a stranger chose this text.
+    if grant.len() > MAX_LEN {
+        return Err(Error::TooLong);
+    }
+    let grant = BASE64URL_NOPAD
+        .decode(grant.as_bytes())
+        .map_err(|_| Error::Malformed)?;
+    match grant.first() {
+        Some(&VERSION) => Ok(grant),
+        Some(_) => Err(Error::UnknownVersion),
+        None => Err(Error::Malformed),
     }
 }
 

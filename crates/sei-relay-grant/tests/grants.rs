@@ -2,7 +2,7 @@ use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ed25519_dalek::Signer;
 use sei_relay_grant::{
     Error, SigningKey, Verified, VerifyingKey, device_grant, provisional_grant, space_certificate,
-    verify,
+    space_of, verify,
 };
 use serde_json::Value;
 
@@ -286,4 +286,24 @@ fn a_signature_that_somebody_else_can_make_is_refused() {
         v.check(&BASE64URL_NOPAD.encode(&forged), &v.device),
         Err(Error::BadSignature)
     );
+}
+
+#[test]
+fn a_space_knows_its_own_certificate() {
+    let v = vectors();
+    let certificate = &v.space_certificate;
+    assert_eq!(space_of(certificate), Some(v.space()));
+    let longer = format!("{certificate}AAAA");
+    let newer = format!("Ag{}", &certificate[2..]);
+    for other in [
+        "",
+        "nonsense",
+        &certificate[4..],
+        &longer,
+        &newer,
+        &v.device_grant,
+        &v.provisional_grant,
+    ] {
+        assert_eq!(space_of(other), None, "{other}");
+    }
 }
