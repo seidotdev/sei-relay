@@ -117,7 +117,7 @@ owner signs in once for each Space. The Space then gets a certificate that the r
 itself, so the relay goes on when this service does not.
 
 It keeps four facts about an account: a random number, a digest of who signed in, when the account
-began, and when it was blocked. It has no log. [The privacy policy](docs/privacy-policy-draft.md) is
+began, and when it was blocked. It keeps no log of requests. [The privacy policy](docs/privacy-policy-draft.md) is
 a draft.
 
 ### Set it up
@@ -189,4 +189,5 @@ cargo test --workspace
 ## License
 
 Sei's own code is under the [MIT License](LICENSE). A file that was copied from another project says
-so in its header and stays under the [Apache License 2.0](LICENSE-APACHE). See [NOTICE](NOTICE).
+so in its header, with its license: that one or the [Apache License 2.0](LICENSE-APACHE). See
+[NOTICE](NOTICE).
