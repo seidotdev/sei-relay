@@ -1,0 +1,22 @@
+{
+  "about": "One grant of each kind, made without this crate from the layout in its documentation. The keys are for tests only. Hex, except the grants and the times.",
+  "service": {
+    "number": 7,
+    "secret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "public": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+  },
+  "space": {
+    "secret": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "public": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7"
+  },
+  "device": {
+    "secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "public": "2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d"
+  },
+  "account": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+  "now": 1800000000,
+  "expires_at": 1800000300,
+  "space_certificate": "AQegoaKjpKWmp6ipqqusra6vKay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbddHVKJOtCcCubF-jFUx0YvoH9L2d1FNZ7uWMfMEts4Is2KHNaXvPLIn6lBJ4aq9NzjIP2gl8TJbAyyBfEyihuQG",
+  "device_grant": "ASmsuuFBvMrwsi4alNNNC8c2HlJtC_4SyJeUvJMilm3XJUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ014uJMwetu48Z2bLor2ZAunbTopQOASEE4FfDs_rI44LUnX1qoT1TyuRVVtU0Y4h-HZXCh6o_QxZL1KWvGmAAH",
+  "provisional_grant": "ASmsuuFBvMrwsi4alNNNC8c2HlJtC_4SyJeUvJMilm3XAAAAAGtJ0yyE1yrFKa1FtafjM5soWZGUSYk-5VTdu3Vi882cfj9xt_pOrTDW7ih3PkrrQmFZkljDwfh7QhSLcCQSUTY-6sgL"
+}

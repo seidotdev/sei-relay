@@ -1,0 +1,19 @@
+[package]
+name = "sei-relay-grant"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The signed grants that a Sei relay lets a Space and its devices in with"
+
+[dependencies]
+data-encoding.workspace = true
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+# The oldest compiler that must build this, because others build the crates with one of their own.
+rust-version = "1.91"
+license = "MIT"
+repository = "https://github.com/seidotdev/sei-relay"
+
+[workspace.dependencies]
+data-encoding = "2.6"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# The tests check tens of thousands of signatures.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
