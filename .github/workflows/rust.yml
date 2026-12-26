@@ -1,0 +1,28 @@
+name: Rust
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/check-public.py
+      - run: rustup update stable --no-self-update
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - run: bash scripts/check-dependencies.sh
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      # The sign-in service runs as WebAssembly.
+      - run: cargo build --locked -p sei-relay-grant --target wasm32-unknown-unknown
+      # The oldest compiler that the crates name can build them.
+      - run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal --no-self-update --target wasm32-unknown-unknown
+          cargo "+$oldest" build --locked --workspace
+          cargo "+$oldest" build --locked -p sei-relay-grant --target wasm32-unknown-unknown
