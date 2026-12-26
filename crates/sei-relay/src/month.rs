@@ -21,9 +21,10 @@ struct Sent {
 
 impl Sent {
     /// Adds what was sent since the last look. A restart of the computer starts the counter again.
+    /// Only a later month starts at 0: a clock may be set back.
     fn advance(&mut self, month: String, counter: u64) {
         let more = counter.checked_sub(self.counter).unwrap_or(counter);
-        if self.month != month {
+        if month > self.month {
             (self.month, self.bytes) = (month, 0);
         }
         self.bytes += more;
@@ -153,6 +154,9 @@ mod tests {
         assert_eq!(meter, sent("2026-12", 1240, 40));
         meter.advance("2027-01".into(), 100);
         assert_eq!(meter, sent("2027-01", 60, 100));
+        // A clock that was set back, over the turn of a year too, does not start it again.
+        meter.advance("2026-12".into(), 150);
+        assert_eq!(meter, sent("2027-01", 110, 150));
     }
 
     #[test]
