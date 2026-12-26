@@ -31,6 +31,7 @@ use clap::Parser;
 use iroh_base::{EndpointId, RelayUrl};
 use sei_relay_grant::VerifyingKey;
 use std::{
+    io::Write as _,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     time::Duration,
@@ -104,7 +105,7 @@ pub struct Args {
     #[arg(long, default_value_t = 10)]
     ip_logins: u32,
     /// Seconds in which a connection must log in.
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
     login_seconds: u64,
     /// Bytes this computer may send in a calendar month (UTC). Then the relay closes until the
     /// next one. [default: 9000000000000 with --account-key, else 0]
@@ -155,7 +156,8 @@ fn account_key(text: &str) -> Result<(u8, VerifyingKey)> {
 
 /// Writes a line to the log. Never pass an address, an endpoint, a URL or a grant of somebody else.
 pub fn log(line: impl std::fmt::Display) {
-    eprintln!("{line}");
+    // Not `eprintln`: that panics when nobody reads the log any more.
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 #[tokio::main]

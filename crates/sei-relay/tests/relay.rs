@@ -179,6 +179,40 @@ async fn a_provisional_grant_ends_with_its_connection() {
     assert!(raw(&url, key(2), Some(&grant)).await.is_err());
 }
 
+/// Whoever has a key can sign a link with any end. That must not harm those who come after it.
+#[tokio::test]
+async fn a_link_that_never_ends_stops_nobody_else() {
+    let (_relay, url) = plain(&[]).await;
+    let _theirs = raw(&url, key(1), None).await.unwrap();
+    let forever = provisional_grant(&signing(1), u64::MAX);
+    // It counts as one of five minutes: the clock of an honest computer may be fast.
+    let guest = raw(&url, key(2), Some(&forever)).await;
+    let _space = raw(&url, key(3), None).await.expect("another login");
+    raw(&url, key(4), Some(&device_of(3, 4))).await.unwrap();
+    guest.unwrap();
+}
+
+/// Whatever reads the log may end before the relay does.
+#[tokio::test]
+async fn a_lost_log_does_not_stop_the_relay() {
+    let addr = format!("127.0.0.1:{}", free_port());
+    let url = format!("http://{addr}");
+    let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_sei-relay"))
+        .args(["--url", &url, "--http", &addr])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    drop(relay.stderr.take());
+    // It starts with a warning, because it serves every Space.
+    let start = Instant::now();
+    while raw(&url.parse().unwrap(), key(1), None).await.is_err() {
+        assert!(start.elapsed() < secs(5) && relay.try_wait().unwrap().is_none());
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A big transfer of one account is held to 512 KiB/s and does not get in the way of another one.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_account_cannot_use_up_the_relay() {

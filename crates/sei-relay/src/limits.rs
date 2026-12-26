@@ -4,12 +4,18 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
     time::Duration,
 };
 use tokio::time::Instant;
+
+/// All that is shared is locked with this. A panic in one connection must not shut out the others,
+/// and nothing here leaves a value half changed.
+pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// New connections that one source address may open at once: an office comes back like that after
 /// the relay was away.
@@ -111,7 +117,7 @@ impl Sources {
 
     /// Lets one more connection in, unless there are too many.
     pub fn enter(&self, from: IpAddr) -> Option<Slot> {
-        let mut known = self.known.lock().unwrap();
+        let mut known = lock(&self.known);
         let source = known.entry(network(from)).or_insert_with(|| {
             Arc::new(Source {
                 open: AtomicU32::new(0),
@@ -124,7 +130,7 @@ impl Sources {
             || source
                 .logins
                 .as_ref()
-                .is_some_and(|logins| !logins.lock().unwrap().take())
+                .is_some_and(|logins| !lock(logins).take())
         {
             return None;
         }
@@ -135,11 +141,11 @@ impl Sources {
     /// Forgets who left and has their full allowance again.
     pub fn sweep(&self) {
         let full = |bucket: &Mutex<Bucket>| {
-            let mut bucket = bucket.lock().unwrap();
+            let mut bucket = lock(bucket);
             bucket.fill();
             bucket.left >= bucket.burst
         };
-        self.known.lock().unwrap().retain(|_, source| {
+        lock(&self.known).retain(|_, source| {
             source.open.load(Relaxed) > 0
                 || !source.logins.as_ref().is_none_or(full)
                 || !source.egress.as_deref().is_none_or(full)

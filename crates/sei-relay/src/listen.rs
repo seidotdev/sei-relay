@@ -24,7 +24,7 @@
 use crate::{
     Args, Result,
     blocked::BlockList,
-    limits::{Slot, Sources},
+    limits::{Slot, Sources, lock},
     log,
     month::Meter,
     relay::{self, Refusal, Relay},
@@ -261,7 +261,7 @@ impl Server {
             quic.shutdown().await?;
         }
         if let Some(meter) = self.meter {
-            let mut meter = meter.lock().unwrap();
+            let mut meter = lock(&meter);
             meter.read()?;
             meter.save()?;
         }
@@ -309,7 +309,7 @@ async fn every_second(relay: Arc<Relay>, meter: Option<Arc<std::sync::Mutex<Mete
         second = (second + 1) % 60;
         relay.sweep();
         let Some(meter) = &meter else { continue };
-        let mut meter = meter.lock().unwrap();
+        let mut meter = lock(meter);
         let mut look = || {
             let (bytes, reopens) = meter.read()?;
             relay.month(bytes, reopens);

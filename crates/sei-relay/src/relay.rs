@@ -5,7 +5,7 @@
 //! of iroh-relay, see NOTICE.
 
 use crate::{
-    limits::{Bucket, SharedBucket, Slot, Sources},
+    limits::{Bucket, SharedBucket, Slot, Sources, lock},
     log,
 };
 use axum::extract::ws::{Message, WebSocket};
@@ -22,7 +22,7 @@ use iroh_relay::{
 };
 use n0_error::{AnyError, anyerr};
 use n0_future::{Sink, Stream};
-use sei_relay_grant::{Verified, VerifyingKey, verify};
+use sei_relay_grant::{PROVISIONAL_SECONDS, Verified, VerifyingKey, verify};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -77,7 +77,7 @@ struct Presence {
 
 impl Space {
     fn reachable(&self) -> bool {
-        let presence = self.presence.lock().unwrap();
+        let presence = lock(&self.presence);
         presence.online > 0 || presence.left.elapsed() < AWAY
     }
 }
@@ -93,7 +93,7 @@ struct Seat {
 impl Seat {
     fn new(space: Arc<Space>, is_space: bool, until: Option<Instant>) -> Self {
         if is_space {
-            space.presence.lock().unwrap().online += 1;
+            lock(&space.presence).online += 1;
         }
         Self {
             space,
@@ -106,7 +106,7 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         if self.is_space {
-            let mut presence = self.space.presence.lock().unwrap();
+            let mut presence = lock(&self.space.presence);
             presence.online -= 1;
             presence.left = Instant::now();
         }
@@ -236,7 +236,7 @@ impl Relay {
                 EndpointId::from_bytes(space).map_err(|_| BadGrant)?
             }
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if state.reopens.is_some() {
             return Err(MonthUsedUp);
         }
@@ -252,13 +252,17 @@ impl Relay {
             None => Owner::Space(id),
             Some(Verified::Device { .. } | Verified::Provisional { .. }) => {
                 let space = state.spaces.get(&id).filter(|space| space.reachable());
+                let space = space.ok_or(SpaceOffline)?.clone();
                 let until = match verified {
+                    // Whoever signed it chose the end. Later than any honest one, it counts as
+                    // that: the clock of the Space may be fast.
                     Some(Verified::Provisional { expires_at, .. }) => {
-                        Some(Instant::now() + Duration::from_secs(expires_at - now))
+                        let left = expires_at.saturating_sub(now).min(PROVISIONAL_SECONDS);
+                        Some(Instant::now() + Duration::from_secs(left))
                     }
                     _ => None,
                 };
-                return Ok(Seat::new(space.ok_or(SpaceOffline)?.clone(), false, until));
+                return Ok(Seat::new(space, false, until));
             }
         };
         if let Some(space) = state.spaces.get(&id) {
@@ -291,7 +295,7 @@ impl Relay {
 
     /// Ends every connection of these accounts and lets them in no more. Says if there are any.
     pub fn block(&self, accounts: HashSet<Account>) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         state.spaces.retain(|_, space| match space.owner {
             Owner::Account(account) if accounts.contains(&account) => {
                 space.closed.cancel();
@@ -306,7 +310,7 @@ impl Relay {
     /// Closes at the line for the month, and opens again in the next one.
     pub fn month(&self, bytes: u64, reopens: Option<String>) {
         self.month_bytes.store(bytes, Relaxed);
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if state.reopens.is_some() != reopens.is_some() {
             log(match &reopens {
                 Some(day) => {
@@ -322,12 +326,12 @@ impl Relay {
     }
 
     pub fn end_all(&self) {
-        self.state.lock().unwrap().end_all();
+        lock(&self.state).end_all();
     }
 
     /// Forgets the Spaces that have been away for too long, and sends their waiting devices off.
     pub fn sweep(&self) {
-        self.state.lock().unwrap().spaces.retain(|_, space| {
+        lock(&self.state).spaces.retain(|_, space| {
             let stays = space.reachable();
             if !stays {
                 space.closed.cancel();
@@ -348,7 +352,7 @@ impl Relay {
         let mut text = String::new();
         let mut line = |name: &str, value: u64| writeln!(text, "sei_relay_{name} {value}").unwrap();
         let (spaces, open) = {
-            let state = self.state.lock().unwrap();
+            let state = lock(&self.state);
             (state.spaces.len(), state.reopens.is_none())
         };
         line("open", open.into());
@@ -413,7 +417,7 @@ pub async fn serve(
         Err(refusal) => {
             relay.count(refusal);
             let mut reason = refusal.code().to_owned();
-            if let (MonthUsedUp, Some(day)) = (refusal, &relay.state.lock().unwrap().reopens) {
+            if let (MonthUsedUp, Some(day)) = (refusal, &lock(&relay.state).reopens) {
                 reason = format!("{reason}: open again on {day}");
             }
             // An error either way: that it is refused, or that it has already gone.
@@ -522,7 +526,7 @@ impl Sink<Bytes> for Link {
     fn start_send(mut self: Pin<&mut Self>, frame: Bytes) -> Result<(), StreamError> {
         // This frame goes out now. What it owes delays the next one of this connection.
         let until = (self.egress.iter().flatten())
-            .filter_map(|bucket| bucket.lock().unwrap().charge(frame.len()))
+            .filter_map(|bucket| lock(bucket).charge(frame.len()))
             .max();
         self.wait = until.map(|until| Box::pin(sleep_until(until)));
         Pin::new(&mut self.socket)
@@ -559,7 +563,7 @@ impl ExportKeyingMaterial for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sei_relay_grant::{SigningKey, device_grant};
+    use sei_relay_grant::{SigningKey, device_grant, provisional_grant};
     use tokio::time::advance;
 
     /// Through a socket this would take ten minutes.
@@ -594,5 +598,11 @@ mod tests {
             waiting.space.closed.is_cancelled(),
             "whoever waited is sent off"
         );
+
+        // Whatever end a link names, it is of use for five minutes.
+        let _online = relay.admit(space, None).unwrap();
+        let forever = provisional_grant(&key(1), u64::MAX);
+        let until = relay.admit(device, Some(&forever)).unwrap().until.unwrap();
+        assert_eq!(until - Instant::now(), Duration::from_secs(300));
     }
 }
