@@ -142,11 +142,14 @@ impl Server {
             (Some(url), Some(state)) => {
                 let mut list = BlockList::open(url.clone(), state)?;
                 let every = Duration::from_secs(args.block_list_every);
-                relay.block_list_read.store(list.read(), Relaxed);
-                // A list from before is good enough to start with: a restart has to be quick.
-                if !relay.block(list.accounts()?) {
-                    pull(&relay, &mut list).await?;
+                // A list that was read once is good enough to start with, even when nobody is on it:
+                // a restart has to be quick, also without the sign-in service.
+                if list.read() == 0 {
+                    let pulled = list.pull().await;
+                    pulled.map_err(|error| format!("cannot read the block list: {error}"))?;
                 }
+                relay.block_list_read.store(list.read(), Relaxed);
+                relay.block(list.accounts()?);
                 tasks.spawn({
                     let relay = relay.clone();
                     async move {

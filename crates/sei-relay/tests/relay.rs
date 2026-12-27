@@ -529,12 +529,53 @@ async fn a_blocked_account_loses_the_relay() {
     );
     let age = relay.total("sei_relay_block_list_age_seconds").await;
     assert!((1000..1030).contains(&age), "{age}");
+}
+
+/// The sign-in service may be away when the relay starts again. What counts then is that the whole
+/// list was read once, not that somebody is on it.
+#[tokio::test]
+async fn a_relay_starts_without_the_sign_in_service_once_it_has_read_the_list() {
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("blocked.json");
+    let nobody = format!("http://127.0.0.1:{}/blocked", free_port());
+    let refuses = async |why: &str| {
+        let key = account_key();
+        let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_sei-relay"))
+            .args(["--url", "http://127.0.0.1:1", "--http", "127.0.0.1:0"])
+            .args(["--account-key", &key, "--month-egress", "0"])
+            .args(["--block-list", &nobody, "--state"])
+            .arg(state.path())
+            .kill_on_drop(true)
+            .output();
+        let run = tokio::time::timeout(secs(20), run).await;
+        let run = run.unwrap_or_else(|_| panic!("it started: {why}")).unwrap();
+        assert!(!run.status.success(), "{why}");
+    };
+    refuses("it never read the list").await;
+
+    let (list, _answers) = sign_in_service().await;
+    let (relay, _) = with_accounts(state.path(), &["--block-list", &list]).await;
     relay.stop().await;
-    // An older relay did not note when that was.
-    kept.as_object_mut().unwrap().remove("read");
-    std::fs::write(&file, kept.to_string()).unwrap();
-    let (_relay, url) = with_accounts(state.path(), &["--block-list", &nobody]).await;
-    assert!(raw(&url, key(1), Some(&certificate(1, 1))).await.is_err());
+    let (relay, url) = with_accounts(state.path(), &["--block-list", &nobody]).await;
+    raw(&url, key(1), Some(&certificate(1, 1))).await.unwrap();
+    relay.stop().await;
+
+    let account = data_encoding::HEXLOWER.encode(&[1; 16]);
+    for (why, text) in [
+        ("cut off", r#"{"after":0,"acc"#.to_owned()),
+        ("no time", r#"{"after":0,"accounts":[]}"#.to_owned()),
+        (
+            "only the first part of the list was read",
+            format!(r#"{{"after":1,"accounts":["{account}"],"read":0}}"#),
+        ),
+        (
+            "the accounts are gone",
+            format!(r#"{{"after":41,"accounts":[],"read":{}}}"#, now()),
+        ),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        refuses(why).await;
+    }
 }
 
 /// The loopback interface stands in for the one to the internet.

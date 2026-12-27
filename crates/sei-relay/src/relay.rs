@@ -307,8 +307,8 @@ impl Relay {
         Ok(Seat::new(space, true, None))
     }
 
-    /// Ends every connection of these accounts and lets them in no more. Says if there are any.
-    pub fn block(&self, accounts: HashSet<Account>) -> bool {
+    /// Ends every connection of these accounts and lets them in no more.
+    pub fn block(&self, accounts: HashSet<Account>) {
         let mut state = lock(&self.state);
         state.spaces.retain(|_, space| match space.owner {
             Owner::Account(account) if accounts.contains(&account) => {
@@ -318,7 +318,6 @@ impl Relay {
             _ => true,
         });
         state.blocked = accounts;
-        !state.blocked.is_empty()
     }
 
     /// Closes at the line for the month, and opens again in the next one.
