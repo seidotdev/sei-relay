@@ -150,6 +150,10 @@ status 429 behind a proxy.
 | `sei_relay_block_list_age_seconds` | Since the last good answer, also when that was before a restart |
 | `sei_relay_refused_total{reason="…"}` | By reason: the words above, and those below |
 
+`/accounts`, beside `/metrics`, is for the operator who has to find an account that harms the others.
+Each line has an account that is here now and the bytes sent for it since it came, the most first. It
+is the one place that names accounts, so let nobody else reach that address, and keep no copy.
+
 These end a connection before anybody has logged in, so a client does not get them as a word:
 
 | Reason in the totals | |

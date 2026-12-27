@@ -221,8 +221,10 @@ impl Server {
         if let Some(addr) = args.metrics {
             let tcp = bind(addr)?;
             metrics_addr = Some(tcp.local_addr()?);
-            let relay = relay.clone();
-            let router = Router::new().route("/metrics", get(|| async move { relay.totals() }));
+            let (relay, named) = (relay.clone(), relay.clone());
+            let router = Router::new()
+                .route("/metrics", get(|| async move { relay.totals() }))
+                .route("/accounts", get(|| async move { named.accounts() }));
             tasks.spawn(async move { axum::serve(tcp, router).await.unwrap_or_default() });
         }
         Ok(Self {

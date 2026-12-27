@@ -74,6 +74,8 @@ struct Space {
     owner: Owner,
     clients: Clients,
     egress: Option<SharedBucket>,
+    /// What went out for its owner. All Spaces of an account share it.
+    sent: Arc<AtomicU64>,
     /// Ends every connection of the table.
     closed: CancellationToken,
     presence: Mutex<Presence>,
@@ -290,6 +292,7 @@ impl Relay {
             id,
             owner,
             clients: Clients::default(),
+            sent: shared.map(|space| space.sent.clone()).unwrap_or_default(),
             egress: match shared {
                 Some(space) => space.egress.clone(),
                 None => Bucket::egress(self.account_egress),
@@ -356,6 +359,24 @@ impl Relay {
         // This order: one that ends in between must not make it negative.
         let ended = self.metrics.disconnects.get();
         self.metrics.accepts.get() - ended
+    }
+
+    /// For the operator, who must find the account that harms the others: the bytes sent for each
+    /// one that is here now, the most first. It names accounts, so it never goes into a log.
+    pub fn accounts(&self) -> String {
+        let mut accounts: Vec<_> = {
+            let state = lock(&self.state);
+            let sent = state.spaces.values().filter_map(|space| match space.owner {
+                Owner::Account(account) => Some((account, space.sent.load(Relaxed))),
+                Owner::Space(_) => None,
+            });
+            sent.collect::<HashMap<_, _>>().into_iter().collect()
+        };
+        accounts.sort_by_key(|(_, sent)| std::cmp::Reverse(*sent));
+        let line = |(account, sent): (Account, u64)| {
+            format!("{} {sent}\n", data_encoding::HEXLOWER.encode(&account))
+        };
+        accounts.into_iter().map(line).collect()
     }
 
     /// Totals in the text format of Prometheus.
@@ -500,6 +521,10 @@ impl Link {
         let until = (self.egress.iter().flatten())
             .filter_map(|bucket| lock(bucket).charge(bytes + AROUND))
             .max();
+        if let Some(seat) = &self.seat {
+            let bytes = (bytes + AROUND) as u64;
+            seat.space.sent.fetch_add(bytes, Relaxed);
+        }
         self.wait = until.map(|until| Box::pin(sleep_until(until)));
     }
 

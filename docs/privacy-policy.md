@@ -1,13 +1,12 @@
 # Privacy policy for the official Sei relay
 
-> **Draft of 26 December 2026. Not in force, and not checked by a lawyer.** What is in brackets is
-> still open.
+In force from 27 December 2026.
 
 This is about the two services that we run for Sei: the relay at `relay.sei.dev` and the sign-in at
 `id.sei.dev`. You need neither at home, over a private network such as Tailscale, or with a relay of
 your own. Then nothing here applies to you.
 
-Responsible: [name, address and mail address of the operator].
+Responsible: Frank Dai, California, United States, <support@sei.dev>.
 
 ## In short
 
@@ -41,8 +40,8 @@ somebody tried, under a digest of the source address, the mail address or the ac
 you signed in for 15 minutes. If you choose mail, another one keeps your address in your browser for
 ten minutes, until you have entered the code. Cookies are only for signing in. None follows you.
 
-**Backups.** Our database can be set back to any moment of the last [7 or 30, by the plan at
-Cloudflare] days. For so long, what we deleted still exists in that history. We use it only after a
+**Backups.** Our database can be set back to any moment of the last seven
+days. For so long, what we deleted still exists in that history. We use it only after a
 failure.
 
 **Logs.** The sign-in service writes no log of requests, addresses or codes.
@@ -66,25 +65,37 @@ dates at once. The random number of the account goes on a public list, so that r
 certificates. It stays there for good, and nothing connects it with you any more.
 
 **If we blocked your account, you cannot delete it, and we keep the digest.** Otherwise a blocked
-person could delete the account and simply come back. We block an account when it [harms the relay or
-others, see the terms of use]. If you think that we were wrong, write to us.
+person could delete the account and simply come back. "Fair use" below says when we block
+one. If you think that we were wrong, write to us.
 
 ## Who else is involved
 
 - **Cloudflare** runs the sign-in service and its database, and handles your requests to it.
-- **[Mail service]** sends the codes. It gets your address and the message, and keeps them for
-  [time].
-- **[Host of the relay]** runs the computer of the relay.
+- **Resend** sends the codes. It gets your address and the message, and keeps them for 30 days.
+- **Oracle** runs the computer of the relay, in San Jose, California.
 - **Google, GitHub or Apple**, if you choose them, learn that you sign in to Sei. Their own policies
   apply.
 
-[Countries, and the basis for sending data there.]
+All of them are companies in the United States, and the relay is there too. Cloudflare answers from
+a place near you, which can be in another country.
+
+## Fair use
+
+The relay is free, and everybody who signed in shares it. So it has limits for speed and for the
+traffic of a month, and we do not promise that it always runs. We block an account that attacks the
+relay or other people, gets around the limits, or uses so much that others cannot use the relay.
+Blocking ends its use of our relay and nothing else: your own network, Tailscale and a relay of your
+own go on.
 
 ## Your rights
 
-[Legal bases, rights to information, correction, deletion and complaint, by the law that applies.]
-Write to [mail address]. Because we keep no name and no address, we can find your account only
-while you are signed in, or if you tell us the address or the number that you signed in with.
+We use what is described here to give you the service that you ask for, and to protect it and others
+from abuse. We use it for nothing else.
+
+You can ask us what we have about you, and ask us to correct or delete it. You can object, and you
+can complain to the data protection authority where you live. Write to <support@sei.dev>. Because we
+keep no name and no address, we can find your account only while you are signed in, or if you tell us
+the address or the number that you signed in with.
 
 ## Changes
 

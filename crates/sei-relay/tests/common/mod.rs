@@ -136,11 +136,12 @@ impl Program {
     }
 
     pub async fn totals(&self) -> String {
-        http(
-            self.ready["metricsAddr"].as_str().unwrap(),
-            &get("/metrics"),
-        )
-        .await
+        self.page("/metrics").await
+    }
+
+    /// What only the operator sees.
+    pub async fn page(&self, path: &str) -> String {
+        http(self.ready["metricsAddr"].as_str().unwrap(), &get(path)).await
     }
 }
 

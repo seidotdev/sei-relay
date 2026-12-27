@@ -115,7 +115,8 @@ pub struct Args {
     #[arg(long)]
     month_interface: Option<String>,
 
-    /// Serve totals here at /metrics, for Prometheus. Do not open it to the internet.
+    /// Serve totals here at /metrics, for Prometheus, and at /accounts what each account uses. That
+    /// names accounts: listen on 127.0.0.1, and do not open it to others.
     #[arg(long)]
     metrics: Option<SocketAddr>,
     /// Seconds that open connections get to end by themselves when the relay stops.

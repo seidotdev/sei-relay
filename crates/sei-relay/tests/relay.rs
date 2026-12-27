@@ -286,6 +286,19 @@ async fn one_account_cannot_use_up_the_relay() {
         open.iter()
             .all(|(_, connection)| connection.close_reason().is_none())
     );
+
+    // The operator sees who it was: both Spaces together, and the busy account first.
+    let page = relay.page("/accounts").await;
+    let accounts: Vec<(&str, u64)> = (page.lines())
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(account, _)| account.len() == 32)
+        .map(|(account, sent)| (account, sent.parse().unwrap()))
+        .collect();
+    let [(first, most), (second, least)] = accounts[..] else {
+        panic!("{page}");
+    };
+    assert_eq!((first, second), (&*"01".repeat(16), &*"02".repeat(16)));
+    assert!(most > 3_000_000 && least < most / 4, "{page}");
 }
 
 /// Many accounts behind one address share a limit too.

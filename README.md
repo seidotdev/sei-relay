@@ -117,8 +117,8 @@ owner signs in once for each Space. The Space then gets a certificate that the r
 itself, so the relay goes on when this service does not.
 
 It keeps four facts about an account: a random number, a digest of who signed in, when the account
-began, and when it was blocked. It keeps no log of requests. [The privacy policy](docs/privacy-policy-draft.md) is
-a draft.
+began, and when it was blocked. It keeps no log of requests. See [the privacy
+policy](docs/privacy-policy.md).
 
 ### Set it up
 
@@ -160,7 +160,18 @@ a draft.
      openssl pkey -inform DER -pubout -outform DER | tail -c 32 | xxd -p -c 32
    ```
 
+### The relay at Oracle Cloud
+
+[`deploy/deploy.sh`](deploy/deploy.sh) makes the computer, its network, the certificate and the
+service. Run it again when the computer is gone: its address stays. It asks for a file of settings,
+which [`oracle.sh`](deploy/oracle.sh) and [`setup.sh`](deploy/setup.sh) name. On another Ubuntu
+computer, `setup.sh` alone does.
+
 ### Run it
+
+- **Find an account that harms the others.** On the computer of the relay,
+  `curl http://127.0.0.1:9090/accounts` lists who is here and how much was sent for each. Do not keep
+  that list.
 
 - **Block an account.** The relay ends its connections in about a minute. It cannot be taken back.
 
