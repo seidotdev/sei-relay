@@ -390,6 +390,8 @@ impl Space {
             }
             Ok(Answer::UsedUp { until }) => self.end_all(Some(until)),
             Ok(Answer::Refused(_)) => self.end_all(None),
+            // The next message does.
+            Ok(Answer::AskAgain) => {}
             Err(error) => {
                 worker::console_error!("the ledger does not answer: {error}");
                 self.not_before.set(now() + PAUSE);
@@ -517,14 +519,23 @@ impl Space {
         if let Some(account) = &claim.account {
             let end = now() + LOGIN_TIME;
             socket.serialize_attachment(Link::Asking { end })?;
-            let answer = self.take(account.clone(), FIRST).await;
-            // It may have left meanwhile.
-            if !matches!(Link::of(socket), Some(Link::Asking { .. })) {
+            // It may leave meanwhile, or take too long.
+            let waits = || Link::of(socket).is_some_and(|link| !self.is_over(&link));
+            let mut answer = self.take(account.clone(), FIRST).await;
+            if matches!(answer, Ok(Answer::AskAgain)) && waits() {
+                answer = self.take(account.clone(), FIRST).await;
+            }
+            if !waits() {
+                self.end(socket);
                 return Ok(());
             }
             (left, day) = match answer {
                 Ok(Answer::Taken { messages, day }) => (messages, day),
                 Ok(Answer::Refused(why)) => return refuse(&why),
+                Ok(Answer::AskAgain) => {
+                    self.end(socket);
+                    return Ok(());
+                }
                 Ok(Answer::UsedUp { until }) => {
                     // First the reason: a client without one tries again soon.
                     refuse(&used_up(until))?;

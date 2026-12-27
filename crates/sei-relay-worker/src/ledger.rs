@@ -53,6 +53,9 @@ pub enum Answer {
         day: u64,
     },
     Refused(String),
+    /// Nothing was taken: it had to read who is blocked first, and whoever asks may have left
+    /// meanwhile.
+    AskAgain,
     /// Nothing is left until this time, in milliseconds since 1970.
     UsedUp {
         until: u64,
@@ -173,9 +176,11 @@ impl DurableObject for Ledger {
 impl Ledger {
     async fn take(&self, take: Take) -> Result<Answer> {
         let storage = self.state.storage();
-        if self.count("SELECT count(*) AS n FROM complete", [])? == 0 {
+        let complete = "SELECT count(*) AS n FROM complete";
+        if self.env.var("BLOCK_LIST").is_ok() && self.count(complete, [])? == 0 {
             // Nobody gets in before it is known who is blocked, also not while another one waits.
             self.try_pull().await?;
+            return Ok(Answer::AskAgain);
         }
         let blocked = "SELECT count(*) AS n FROM blocked WHERE account = ?";
         if self.count(blocked, [(*take.account).into()])? > 0 {

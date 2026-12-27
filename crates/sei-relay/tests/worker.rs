@@ -520,7 +520,9 @@ async fn a_session_outlives_a_restart() {
     let device = endpoint(key(2), over(&url, Some(device_of(1, 2)))).await;
     let session = dial(&device, 1, &url).await.unwrap();
     assert!(echo(&session).await);
-    let _worker = worker.again(port, &[]);
+    // Not on this thread: the session would stand still, and end, while others take their turn.
+    let again = tokio::task::spawn_blocking(move || worker.again(port, &[]));
+    let _worker = again.await.unwrap();
     let start = Instant::now();
     while !echo(&session).await {
         assert!(start.elapsed() < secs(25) && session.close_reason().is_none());
@@ -718,9 +720,18 @@ async fn a_blocked_account_loses_the_worker() {
     blocked(9, 9).await;
 }
 
-/// What the sign-in service does not answer: a query with this in it. How many of the accounts 9
-/// and 8 are blocked, with the numbers 7 and 8. And how many milliseconds an answer takes.
-type Service = Arc<Mutex<(&'static str, u8, u64)>>;
+/// What the sign-in service does.
+struct State {
+    /// It does not answer a query with this in it.
+    fails: &'static str,
+    /// How many of the accounts 9 and 8 are blocked, with the numbers 7 and 8.
+    blocked: u8,
+    /// How many milliseconds an answer takes.
+    takes: u64,
+    /// How often it was asked.
+    asked: u32,
+}
+type Service = Arc<Mutex<State>>;
 const ALL: &str = "";
 const SECOND_PART: &str = "after=7";
 const NOTHING: &str = "nothing";
@@ -729,13 +740,22 @@ const SLOW: u64 = 300;
 const STUCK: u64 = 20_000;
 
 /// Stands in for a sign-in service that is slow and sometimes away.
-async fn slow_service(state: (&'static str, u8, u64)) -> (String, Service) {
-    let service = Arc::new(Mutex::new(state));
+async fn slow_service(fails: &'static str, blocked: u8, takes: u64) -> (String, Service) {
+    let service = Arc::new(Mutex::new(State {
+        fails,
+        blocked,
+        takes,
+        asked: 0,
+    }));
     let now = service.clone();
     let answer = async move |uri: axum::http::Uri| {
-        let takes = now.lock().unwrap().2;
+        let takes = {
+            let mut now = now.lock().unwrap();
+            now.asked += 1;
+            now.takes
+        };
         sleep(Duration::from_millis(takes)).await;
-        let (fails, blocked, _) = *now.lock().unwrap();
+        let State { fails, blocked, .. } = *now.lock().unwrap();
         let query = uri.query().unwrap();
         if query.contains(fails) {
             return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -765,11 +785,11 @@ async fn refused(url: &RelayUrl, n: u8) -> Option<String> {
 /// Until then nobody knows who is blocked. A client that hears no reason tries again soon.
 #[tokio::test]
 async fn nobody_gets_in_before_the_whole_list_was_read() {
-    let (list, service) = slow_service((ALL, 1, SLOW)).await;
+    let (list, service) = slow_service(ALL, 1, SLOW).await;
     let worker = Worker::alone(free_port(), &[&list, OPERATOR]);
     let url = &worker.url;
     for fails in [ALL, SECOND_PART] {
-        service.lock().unwrap().0 = fails;
+        service.lock().unwrap().fails = fails;
         // The second one comes while the first one waits for the list.
         let (one, nine) = tokio::join!(refused(url, 1), refused(url, 9));
         for (n, why) in [(1, one), (9, nine)] {
@@ -780,7 +800,7 @@ async fn nobody_gets_in_before_the_whole_list_was_read() {
     let taken = operator(url, "accounts", &OPERATOR[13..]).await;
     assert!(taken.ends_with("[]"), "{taken}");
 
-    service.lock().unwrap().0 = NOTHING;
+    service.lock().unwrap().fails = NOTHING;
     assert_eq!(refused(url, 1).await, None);
     assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
 }
@@ -788,18 +808,21 @@ async fn nobody_gets_in_before_the_whole_list_was_read() {
 /// Even when nobody is on it.
 #[tokio::test]
 async fn the_last_whole_list_counts_while_the_sign_in_service_is_away() {
-    let (list, service) = slow_service((NOTHING, 0, SLOW)).await;
+    let (list, service) = slow_service(NOTHING, 0, SLOW).await;
     let port = free_port();
     let worker = Worker::alone(port, &[&list]);
     assert_eq!(refused(&worker.url, 1).await, None);
-    service.lock().unwrap().0 = ALL;
+    service.lock().unwrap().fails = ALL;
     let worker = worker.again(port, &[&list]);
     let url = &worker.url;
     let mut one = frames(url, key(1), &certificate(1, 1)).await;
     let mut nine = frames(url, key(9), &certificate(9, 9)).await;
 
     // A part of what is new counts at once, and takes nothing away from what was known.
-    *service.lock().unwrap() = (SECOND_PART, 1, SLOW);
+    {
+        let mut service = service.lock().unwrap();
+        (service.fails, service.blocked) = (SECOND_PART, 1);
+    }
     assert!(ends(&mut nine, secs(75)).await);
     assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
     assert_eq!(refused(url, 2).await, None);
@@ -809,21 +832,55 @@ async fn the_last_whole_list_counts_while_the_sign_in_service_is_away() {
 /// The first login after a quiet time goes by the list that is there, and has it renewed.
 #[tokio::test]
 async fn a_login_does_not_wait_for_a_stuck_sign_in_service() {
-    let (list, service) = slow_service((NOTHING, 1, SLOW)).await;
+    let (list, service) = slow_service(NOTHING, 1, SLOW).await;
     let worker = Worker::alone(free_port(), &[&list]);
     let url = &worker.url;
     assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
     // Nobody is here, so within a minute it stops to ask for the list.
     sleep(secs(63)).await;
-    service.lock().unwrap().1 = 2;
+    service.lock().unwrap().blocked = 2;
     let mut eight = frames(url, key(8), &certificate(8, 8)).await;
     assert!(ends(&mut eight, secs(5)).await);
 
-    service.lock().unwrap().2 = STUCK;
+    service.lock().unwrap().takes = STUCK;
     let start = Instant::now();
     assert_eq!(refused(url, 1).await, None);
     assert!(start.elapsed() < secs(3), "{:?}", start.elapsed());
     for blocked in [8, 9] {
         assert!(refused(url, blocked).await.unwrap().contains("(blocked)"));
     }
+}
+
+/// A relay that reads the list for the first time, from a service this slow.
+async fn first_look(takes: u64) -> (Worker, Service) {
+    let (list, service) = slow_service(NOTHING, 1, takes).await;
+    let more = [&*list, OPERATOR, "ACCOUNT_MESSAGES:500"];
+    (Worker::alone(free_port(), &more), service)
+}
+
+/// It has nothing to pay, and does not count as here.
+#[tokio::test]
+async fn a_login_that_gave_up_leaves_nothing_behind() {
+    // Both parts of the list take longer than a login may, or only longer than these clients wait.
+    let (late, early) = (first_look(5800).await, first_look(3000).await);
+    let check = async |(worker, service): (Worker, Service)| {
+        let url = &worker.url;
+        let certificates = [1, 2].map(|space| (key(space), certificate(1, space)));
+        let [one, two] = &certificates;
+        let login = async |(key, grant): &(iroh::SecretKey, String)| {
+            raw(url, key.clone(), Some(grant)).await.err()
+        };
+        let (first, second) = tokio::join!(login(one), login(two));
+        assert!(first.is_some() && second.is_some());
+        sleep(secs(15)).await;
+        let taken = operator(url, "accounts", &OPERATOR[13..]).await;
+        assert!(taken.ends_with("[]"), "{taken}");
+        // While somebody is here it asks every minute.
+        let asked = service.lock().unwrap().asked;
+        sleep(secs(63)).await;
+        assert_eq!(service.lock().unwrap().asked, asked);
+        // The account has enough for both of them.
+        assert_eq!((login(one).await, login(two).await), (None, None));
+    };
+    tokio::join!(check(late), check(early));
 }
