@@ -188,6 +188,20 @@ pub fn space_of(certificate: &str) -> Option<[u8; 32]> {
     fields.last_chunk().copied()
 }
 
+/// The endpoint that a certificate or a device grant is for. `None` for a provisional grant, which
+/// works for anybody, and for what is no grant. It says nothing about who signed it.
+///
+/// A relay that has to find the Space before the peer has proved its key gives this to [`verify`],
+/// and compares it with the proven key later.
+pub fn peer_of(grant: &str) -> Option<[u8; 32]> {
+    let grant = decode(grant).ok()?;
+    let (fields, _) = grant[1..].split_last_chunk::<64>()?;
+    if fields.len() == 40 {
+        return None;
+    }
+    fields.last_chunk().copied()
+}
+
 /// The bytes of a grant of the version that is known here.
 fn decode(grant: &str) -> Result<Vec<u8>, Error> {
     // Before anything is decoded: a stranger chose this text.

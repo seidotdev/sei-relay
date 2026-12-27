@@ -1,8 +1,8 @@
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ed25519_dalek::Signer;
 use sei_relay_grant::{
-    Error, SigningKey, Verified, VerifyingKey, device_grant, provisional_grant, space_certificate,
-    space_of, verify,
+    Error, SigningKey, Verified, VerifyingKey, device_grant, peer_of, provisional_grant,
+    space_certificate, space_of, verify,
 };
 use serde_json::Value;
 
@@ -305,5 +305,17 @@ fn a_space_knows_its_own_certificate() {
         &v.provisional_grant,
     ] {
         assert_eq!(space_of(other), None, "{other}");
+    }
+}
+
+/// A relay finds the Space with this before anybody has proved a key.
+#[test]
+fn a_grant_names_whom_it_is_for() {
+    let v = vectors();
+    assert_eq!(peer_of(&v.space_certificate), Some(v.space()));
+    assert_eq!(peer_of(&v.device_grant), Some(v.device));
+    let cut = &v.device_grant[..100];
+    for nobody in [&v.provisional_grant, "", "nonsense", cut] {
+        assert_eq!(peer_of(nobody), None, "{nobody}");
     }
 }
