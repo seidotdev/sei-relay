@@ -209,6 +209,11 @@ curl -X POST -H "Authorization: Bearer $OPERATOR_KEY" https://relay.example/oper
 curl -X POST -H "Authorization: Bearer $OPERATOR_KEY" https://relay.example/operator/end
 ```
 
+To change to a relay on a computer behind the same address, keep a route for `/operator/*` on this
+Worker, delete that for `/*`, and then send everybody off twice, ten seconds apart. A route takes some
+seconds to be gone everywhere, and who comes back before that comes back here. A Space and its devices
+only meet at the same relay. To change back, add the route and stop the other relay.
+
 This measures any relay. `ACCOUNT_KEY` is a private key that the relay knows, so make one for the test
 and never use that of the sign-in service. The tool prints the public key:
 
