@@ -1,6 +1,9 @@
 //! The program, reached over the network by real endpoints. All keys are made up.
 
 mod common;
+// Without `allow`: a test that only one of the relays runs is an error.
+#[path = "common/shared.rs"]
+mod shared;
 
 use common::*;
 use futures_util::{SinkExt, StreamExt};
@@ -10,7 +13,7 @@ use iroh_relay::{
     quic::QuicClient,
     tls::{CaTlsConfig, default_provider},
 };
-use sei_relay_grant::{PROVISIONAL_SECONDS, device_grant, provisional_grant, space_certificate};
+use sei_relay_grant::provisional_grant;
 use std::{
     net::IpAddr,
     sync::{
@@ -29,182 +32,73 @@ fn version() -> axum::http::HeaderValue {
         .unwrap()
 }
 
-/// Only what the owner of a Space can sign lets anybody in, and only the one it names.
 #[tokio::test]
 async fn only_its_own_grant_lets_somebody_in() {
     let state = tempfile::tempdir().unwrap();
     let (relay, url) = with_accounts(state.path(), &[]).await;
-    let _space = raw(&url, key(1), Some(&certificate(7, 1))).await.unwrap();
-    let _device = raw(&url, key(2), Some(&device_of(1, 2))).await.unwrap();
-    let stranger = space_certificate(&signing(9), 1, &[7; 16], id(3).as_bytes());
-    let for_itself = device_grant(&signing(3), id(3).as_bytes());
-    let ended = provisional_grant(&signing(1), now() - PROVISIONAL_SECONDS);
-    for (what, grant, reason) in [
-        ("any other program", None, "sign-in-needed"),
-        (
-            "the certificate of another Space",
-            Some(certificate(7, 1)),
-            "bad-grant",
-        ),
-        (
-            "a certificate that nobody issued",
-            Some(stranger),
-            "bad-grant",
-        ),
-        (
-            "the grant of another device",
-            Some(device_of(1, 2)),
-            "bad-grant",
-        ),
-        (
-            "a Space that is not here",
-            Some(for_itself),
-            "space-offline",
-        ),
-        ("a link that has ended", Some(ended), "expired"),
-        ("nonsense", Some("nonsense".into()), "bad-grant"),
-    ] {
-        let error = raw(&url, key(3), grant.as_deref()).await.expect_err(what);
-        assert!(error.contains(&format!("({reason})")), "{what}: {error}");
-    }
-    // An endpoint of iroh learns the reason too.
-    let endpoint = endpoint(key(3), over(&url, None)).await;
-    assert_eq!(denied(&endpoint).await, "sign-in-needed");
-    assert_eq!(
-        relay
-            .total("sei_relay_refused_total{reason=\"expired\"}")
-            .await,
-        1
-    );
+    shared::a_bad_grant_lets_nobody_in(&url).await;
+    let expired = "sei_relay_refused_total{reason=\"expired\"}";
+    assert_eq!(relay.total(expired).await, 1);
+    shared::the_grant_of_another_lets_nobody_in(&url).await;
 }
 
-/// Knowing the endpoint of a Space is not enough to take its place.
+/// Where accounts are wanted and where not: what a Space shows is another thing there.
+#[tokio::test]
+async fn a_device_reaches_its_space() {
+    let state = tempfile::tempdir().unwrap();
+    let (_relay, url) = with_accounts(state.path(), &[]).await;
+    shared::a_device_reaches_its_space(&url, shared::certified).await;
+    let (_relay, url) = plain(&[]).await;
+    shared::a_device_reaches_its_space(&url, |_| None).await;
+}
+
 #[tokio::test]
 async fn nobody_takes_the_place_of_a_space() {
+    let state = tempfile::tempdir().unwrap();
+    let (relay, url) = with_accounts(state.path(), &[]).await;
+    shared::nobody_takes_the_place_of_a_space(&url, shared::certified).await;
+    let wrong = "sei_relay_refused_total{reason=\"wrong-key-or-url\"}";
+    assert_eq!(relay.total(wrong).await, 2);
     let (relay, url) = plain(&[]).await;
-    let mut space = raw(&url, key(1), None).await.unwrap();
-    let mut device = raw(&url, key(2), Some(&device_of(1, 2))).await.unwrap();
-
-    let mut request = format!("{url}relay")
-        .replace("http", "ws")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", version());
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    let challenge = socket.next().await.unwrap().unwrap().into_data();
-    assert_eq!(challenge[0], 0, "a challenge comes first");
-    // The answer to it: whose key it is, and a signature, which is of another key.
-    let mut answer = vec![1];
-    answer.extend(id(1).as_bytes());
-    answer.push(64);
-    answer.extend(key(9).sign(&challenge[1..]).to_bytes());
-    socket.send(Message::binary(answer)).await.unwrap();
-    let refused = socket.next().await.unwrap().unwrap().into_data();
-    assert_eq!(refused[0], 3, "{refused:?}");
-    assert_eq!(
-        relay
-            .total("sei_relay_refused_total{reason=\"wrong-key-or-url\"}")
-            .await,
-        1
-    );
-
-    send(&mut device, id(1), b"still you?").await;
-    assert_eq!(
-        receive(&mut space).await,
-        Some((id(2), b"still you?".to_vec()))
-    );
+    shared::nobody_takes_the_place_of_a_space(&url, |_| None).await;
+    assert_eq!(relay.total(wrong).await, 2);
 }
 
-/// Two strangers with accounts of their own: neither packets nor addresses get across.
 #[tokio::test]
 async fn a_device_reaches_its_own_space_and_nobody_else() {
     let state = tempfile::tempdir().unwrap();
     let (_relay, url) = with_accounts(state.path(), &[]).await;
-    let mut a = raw(&url, key(1), Some(&certificate(1, 1))).await.unwrap();
-    let mut b = raw(&url, key(2), Some(&certificate(2, 2))).await.unwrap();
-    let mut device = raw(&url, key(11), Some(&device_of(1, 11))).await.unwrap();
-    let mut sibling = raw(&url, key(12), Some(&device_of(1, 12))).await.unwrap();
-    send(&mut device, id(1), b"mine").await;
-    assert_eq!(receive(&mut a).await, Some((id(11), b"mine".to_vec())));
-    send(&mut a, id(11), b"yours").await;
-    assert_eq!(receive(&mut device).await, Some((id(1), b"yours".to_vec())));
-    send(&mut device, id(2), b"another Space").await;
-    send(&mut a, id(2), b"another Space").await;
-    assert_eq!(receive(&mut b).await, None);
-    send(&mut device, id(12), b"another device").await;
-    assert_eq!(receive(&mut sibling).await, None);
-    drop((a, b, device, sibling));
-
-    // The number of a frame's type may be written longer than it has to be. That is no way around.
-    let mut a = raw(&url, key(1), Some(&certificate(1, 1))).await.unwrap();
-    let mut sibling = raw(&url, key(12), Some(&device_of(1, 12))).await.unwrap();
-    let mut socket = frames(&url, key(11), &device_of(1, 11)).await;
-    for kind in [&[4][..], &[0x40, 4], &[0x80, 0, 0, 4]] {
-        let frame = [kind, id(12).as_bytes(), &[0], b"another device"].concat();
-        socket.send(Message::binary(frame)).await.unwrap();
-        assert_eq!(receive(&mut sibling).await, None, "{kind:?}");
-    }
-    let frame = [&[4], &id(1).as_bytes()[..], &[0], b"mine"].concat();
-    socket.send(Message::binary(frame)).await.unwrap();
-    assert_eq!(receive(&mut a).await, Some((id(11), b"mine".to_vec())));
-    drop((a, sibling, socket));
-
-    let here = |grant| Net {
-        relay_only: false,
-        ..over(&url, Some(grant))
-    };
-    let _a = space(1, here(certificate(1, 1))).await;
-    let _b = space(2, here(certificate(2, 2))).await;
-    let device = endpoint(key(11), here(device_of(1, 11))).await;
-    let learned = async |space| {
-        let known = device.remote_info(id(space)).await;
-        known.is_some_and(|known| known.addrs().any(|addr| addr.addr().is_ip()))
-    };
-    let mine = dial(&device, 1, &url).await.unwrap();
-    assert!(echo(&mine).await);
-    let start = Instant::now();
-    while !learned(1).await {
-        assert!(
-            start.elapsed() < secs(10),
-            "its own Space tells it where it is"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-    assert!(dial(&device, 2, &url).await.is_none());
-    assert!(!learned(2).await);
+    shared::a_device_reaches_nobody_else(&url).await;
+    shared::only_its_own_space_tells_a_device_where_it_is(&url).await;
 }
 
-/// A leaked link is of use for five minutes, also to whoever is already in.
+#[tokio::test]
+async fn the_newest_connection_of_a_key_gets_what_is_for_it() {
+    let state = tempfile::tempdir().unwrap();
+    let (_relay, url) = with_accounts(state.path(), &[]).await;
+    shared::the_newest_connection_of_a_key_gets_what_is_for_it(&url).await;
+}
+
+#[tokio::test]
+async fn a_frame_has_a_greatest_size() {
+    let state = tempfile::tempdir().unwrap();
+    let (_relay, url) = with_accounts(state.path(), &[]).await;
+    shared::a_frame_has_a_greatest_size(&url).await;
+}
+
+#[tokio::test]
+async fn it_answers_probes() {
+    let (_relay, url) = plain(&[]).await;
+    shared::it_answers_probes(&url).await;
+}
+
 #[tokio::test]
 async fn a_provisional_grant_ends_with_its_connection() {
+    let state = tempfile::tempdir().unwrap();
+    let (_relay, url) = with_accounts(state.path(), &[]).await;
+    shared::a_provisional_grant_ends_with_its_connection(&url, shared::certified).await;
     let (_relay, url) = plain(&[]).await;
-    let mut space = raw(&url, key(1), None).await.unwrap();
-    let mut paired = raw(&url, key(3), Some(&device_of(1, 3))).await.unwrap();
-    // It has three seconds left.
-    let grant = provisional_grant(&signing(1), now() + 3 - PROVISIONAL_SECONDS);
-    let mut guest = raw(&url, key(2), Some(&grant)).await.unwrap();
-    let start = Instant::now();
-    ended(&mut guest).await;
-    let after = start.elapsed();
-    assert!(after > secs(1) && after < secs(5), "{after:?}");
-    send(&mut paired, id(1), b"I stay").await;
-    assert!(receive(&mut space).await.is_some());
-    assert!(raw(&url, key(2), Some(&grant)).await.is_err());
-}
-
-/// Whoever has a key can sign a link with any end. That must not harm those who come after it.
-#[tokio::test]
-async fn a_link_that_never_ends_stops_nobody_else() {
-    let (_relay, url) = plain(&[]).await;
-    let _theirs = raw(&url, key(1), None).await.unwrap();
-    let forever = provisional_grant(&signing(1), u64::MAX);
-    // It counts as one of five minutes: the clock of an honest computer may be fast.
-    let guest = raw(&url, key(2), Some(&forever)).await;
-    let _space = raw(&url, key(3), None).await.expect("another login");
-    raw(&url, key(4), Some(&device_of(3, 4))).await.unwrap();
-    guest.unwrap();
+    shared::a_provisional_grant_ends_with_its_connection(&url, |_| None).await;
 }
 
 /// Whatever reads the log may end before the relay does.
@@ -434,6 +328,7 @@ async fn a_relay_of_your_own() {
 async fn a_blocked_account_loses_the_relay() {
     let state = tempfile::tempdir().unwrap();
     let (list, answers) = sign_in_service().await;
+    answers.lock().unwrap().0 = shared::blocks(7, 9);
     let args = [
         "--block-list",
         &list,
@@ -442,44 +337,11 @@ async fn a_blocked_account_loses_the_relay() {
         "--account-egress",
         "4000",
     ];
+    // The two packets for the device use up the allowance for the next half minute.
     let (relay, url) = with_accounts(state.path(), &args).await;
-    let mut space = raw(&url, key(1), Some(&certificate(1, 1))).await.unwrap();
-    let mut device = raw(&url, key(2), Some(&device_of(1, 2))).await.unwrap();
-    let mut other = raw(&url, key(3), Some(&certificate(2, 3))).await.unwrap();
-    let mut other_device = raw(&url, key(4), Some(&device_of(3, 4))).await.unwrap();
+    shared::a_blocked_account_loses_the_relay(&url, &answers, secs(4), secs(3)).await;
 
-    let entry = |number, account: u8| {
-        let account = data_encoding::HEXLOWER.encode(&[account; 16]);
-        format!(r#"{{"blocked":[{{"number":{number},"account":"{account}"}}]}}"#)
-    };
-    // Two packets for the device use up the allowance for the next half minute. That must not
-    // hold back the end.
-    for _ in 0..2 {
-        send(&mut space, id(2), &[0; 60_000]).await;
-    }
-    answers.lock().unwrap().0 = Some(entry(41, 1));
-    let start = Instant::now();
-    ended(&mut space).await;
-    ended(&mut device).await;
-    assert!(start.elapsed() < secs(4), "{:?}", start.elapsed());
-    let error = raw(&url, key(1), Some(&certificate(1, 1)))
-        .await
-        .unwrap_err();
-    assert!(error.contains("(blocked)"), "{error}");
-    let error = raw(&url, key(2), Some(&device_of(1, 2))).await.unwrap_err();
-    assert!(error.contains("(space-offline)"), "{error}");
-    send(&mut other_device, id(3), b"not us").await;
-    assert_eq!(receive(&mut other).await, Some((id(4), b"not us".to_vec())));
-    sleep(secs(2)).await;
-    assert_eq!(
-        answers.lock().unwrap().1.last().unwrap(),
-        "after=41",
-        "it asks for what is new"
-    );
-
-    // An answer that makes no sense, and then none at all: the old list stays, and says so.
-    answers.lock().unwrap().0 = Some(entry(41, 2));
-    sleep(secs(2)).await;
+    // It had an answer that made no sense, and now gets none at all: the old list stays, and says so.
     assert!(
         relay
             .output
@@ -581,40 +443,15 @@ async fn the_relay_closes_at_the_line_for_the_month() {
     let line = ["--month-egress", "60000000", "--month-interface", "lo"];
     let args = [&line[..], &["--account-egress", "0", "--ip-egress", "0"]].concat();
     let (relay, url) = with_accounts(state.path(), &args).await;
-    let direct = |grant| Net {
-        relay_only: false,
-        ..over(&url, Some(grant))
+    let use_up = async |far: iroh::endpoint::Connection| {
+        download(far, Arc::new(AtomicU64::new(0)));
+        let start = Instant::now();
+        while relay.total("sei_relay_open").await == 1 {
+            assert!(start.elapsed() < secs(30));
+            sleep(Duration::from_millis(50)).await;
+        }
     };
-    let host = space(1, direct(certificate(1, 1))).await;
-    let near = endpoint(key(2), direct(device_of(1, 2))).await;
-    let port = host
-        .bound_sockets()
-        .iter()
-        .find(|addr| addr.is_ipv4())
-        .unwrap()
-        .port();
-    let addr = iroh::EndpointAddr::new(id(1)).with_ip_addr(([127, 0, 0, 1], port).into());
-    let near = near.connect(addr, ALPN).await.unwrap();
-    let far = endpoint(key(3), over(&url, Some(device_of(1, 3)))).await;
-    let far = dial(&far, 1, &url).await.unwrap();
-    assert!(echo(&far).await && echo(&near).await);
-
-    let got = Arc::new(AtomicU64::new(0));
-    download(far.clone(), got.clone());
-    let start = Instant::now();
-    while relay.total("sei_relay_open").await == 1 {
-        assert!(start.elapsed() < secs(30));
-        sleep(Duration::from_millis(50)).await;
-    }
-    assert!(!echo(&far).await, "nothing goes through the relay any more");
-    assert!(echo(&near).await, "what is direct stays");
-    let error = raw(&url, key(1), Some(&certificate(1, 1)))
-        .await
-        .unwrap_err();
-    assert!(
-        error.contains("(month-used-up: open again on 20"),
-        "{error}"
-    );
+    shared::a_direct_session_outlives_the_relay_that_closes(&url, use_up).await;
 
     // The line holds after a restart, and is gone in a new month.
     relay.stop().await;
@@ -631,24 +468,31 @@ async fn the_relay_closes_at_the_line_for_the_month() {
     assert!(raw(&url, key(1), Some(&certificate(1, 1))).await.is_ok());
 }
 
-/// A new version of the relay costs a pause, not the session.
 #[tokio::test]
 async fn a_session_outlives_a_restart_of_the_relay() {
     let addr = format!("127.0.0.1:{}", free_port());
     let url = format!("http://{addr}");
     let args = ["--url", &url, "--http", &addr];
     let relay = Program::start(&args).await;
-    let url = url.parse().unwrap();
-    let _space = space(1, over(&url, None)).await;
-    let device = endpoint(key(2), over(&url, Some(device_of(1, 2)))).await;
-    let session = dial(&device, 1, &url).await.unwrap();
-    assert!(echo(&session).await);
-    relay.stop().await;
-    let _relay = Program::start(&args).await;
-    let start = Instant::now();
-    while !echo(&session).await {
-        assert!(start.elapsed() < secs(25) && session.close_reason().is_none());
-    }
+    let restart = async || {
+        relay.stop().await;
+        Program::start(&args).await
+    };
+    shared::a_session_outlives_a_restart(&url.parse().unwrap(), |_| None, restart).await;
+}
+
+#[tokio::test]
+async fn the_last_whole_list_counts() {
+    let state = tempfile::tempdir().unwrap();
+    let (list, answers) = sign_in_service().await;
+    answers.lock().unwrap().0 = shared::blocks(7, 9);
+    let (relay, url) = with_accounts(state.path(), &["--block-list", &list]).await;
+    let restart = async || {
+        relay.stop().await;
+        let nobody = format!("http://127.0.0.1:{}/blocked", free_port());
+        with_accounts(state.path(), &["--block-list", &nobody]).await
+    };
+    shared::the_last_whole_list_counts(&url, restart).await;
 }
 
 /// Before anybody has logged in, a connection is short and there are not many of them.

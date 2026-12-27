@@ -210,7 +210,12 @@ pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A connection that has not logged in.
 pub async fn knock(url: &RelayUrl, grant: &str) -> Result<Socket, tungstenite::Error> {
-    let mut request = format!("{url}relay?token={grant}")
+    knock_with(url, Some(grant)).await
+}
+
+pub async fn knock_with(url: &RelayUrl, grant: Option<&str>) -> Result<Socket, tungstenite::Error> {
+    let token = grant.map(|grant| format!("?token={grant}"));
+    let mut request = format!("{url}relay{}", token.unwrap_or_default())
         .replace("http", "ws")
         .into_client_request()
         .unwrap();
@@ -221,17 +226,22 @@ pub async fn knock(url: &RelayUrl, grant: &str) -> Result<Socket, tungstenite::E
     Ok(tokio_tungstenite::connect_async(request).await?.0)
 }
 
-/// One that has said who it is, and has no answer yet.
-pub async fn ask(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
-    let mut socket = knock(url, grant).await.unwrap();
-    let challenge = socket.next().await.unwrap().unwrap().into_data();
+/// The answer to a challenge: whose key it is, and a signature `by` a key.
+pub fn login(url: &RelayUrl, challenge: &[u8], who: EndpointId, by: &SecretKey) -> Message {
     let mut signed = blake3::Hasher::new_derive_key("iroh-relay handshake v3 challenge signature");
     signed
         .update(&challenge[1..])
         .update(url.as_str().as_bytes());
-    let signature = key.sign(signed.finalize().as_bytes()).to_bytes();
-    let answer = [&[1], &key.public().as_bytes()[..], &[64], &signature].concat();
-    socket.send(Message::binary(answer)).await.unwrap();
+    let signature = by.sign(signed.finalize().as_bytes()).to_bytes();
+    Message::binary([&[1], &who.as_bytes()[..], &[64], &signature].concat())
+}
+
+/// One that has said who it is, and has no answer yet.
+pub async fn ask(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
+    let mut socket = knock(url, grant).await.unwrap();
+    let challenge = socket.next().await.unwrap().unwrap().into_data();
+    let answer = login(url, &challenge, key.public(), &key);
+    socket.send(answer).await.unwrap();
     socket
 }
 
@@ -241,6 +251,32 @@ pub async fn frames(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
     let confirmed = socket.next().await.unwrap().unwrap().into_data();
     assert_eq!(confirmed[..], [2]);
     socket
+}
+
+/// The frame that asks the relay to pass something on.
+pub fn packet(kind: &[u8], to: u8, data: &[u8]) -> Message {
+    Message::binary([kind, id(to).as_bytes(), &[0], data].concat())
+}
+
+/// The next frame, or `None` when nothing comes for a while.
+pub async fn frame(socket: &mut Socket) -> Option<Vec<u8>> {
+    let next = timeout(Duration::from_millis(700), socket.next()).await;
+    Some(next.ok()??.ok()?.into_data().to_vec())
+}
+
+/// Whether the relay ends this connection within `time`.
+pub async fn ends(socket: &mut Socket, time: Duration) -> bool {
+    let end = async { while !matches!(socket.next().await, None | Some(Ok(Message::Close(_)))) {} };
+    timeout(time, end).await.is_ok()
+}
+
+pub async fn ping(socket: &mut Socket, times: usize) {
+    for _ in 0..times {
+        socket
+            .send(Message::binary(&b"\x0912345678"[..]))
+            .await
+            .ok();
+    }
 }
 
 pub async fn send(from: &mut Client, to: EndpointId, data: &[u8]) {
@@ -421,6 +457,7 @@ pub async fn http(addr: &str, request: &str) -> String {
     String::from_utf8_lossy(&answer).into_owned()
 }
 
+/// What it says once, and what it was asked.
 pub type Answers = Arc<Mutex<(Option<String>, Vec<String>)>>;
 
 /// Stands in for the sign-in service: gives `.0` as an answer once, and notes what was asked.
