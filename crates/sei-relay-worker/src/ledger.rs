@@ -21,7 +21,7 @@ const POLL: i64 = 60 * 1000;
 const KEPT: u64 = 7;
 /// Messages a day when the variables make no sense.
 const RELAY: u32 = 1_200_000;
-const ACCOUNT: u32 = 120_000;
+const ACCOUNT: u32 = 300_000;
 
 /// Whose use a row counts when it is that of all accounts.
 const ALL: &str = "";

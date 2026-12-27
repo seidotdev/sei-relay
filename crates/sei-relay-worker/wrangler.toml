@@ -48,4 +48,4 @@ SPACE_EGRESS = "524288"
 # Messages a day that the relay takes, for everybody and for one account. 20 of them count as one of
 # the 100,000 requests that the Free plan gives all objects of an account.
 RELAY_MESSAGES = "1200000"
-ACCOUNT_MESSAGES = "120000"
+ACCOUNT_MESSAGES = "300000"
