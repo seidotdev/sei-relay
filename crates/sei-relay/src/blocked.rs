@@ -51,12 +51,16 @@ pub fn url(text: &str) -> Result<reqwest::Url> {
 impl BlockList {
     pub fn open(url: reqwest::Url, state: &Path) -> Result<Self> {
         let file = state.join("blocked.json");
-        let known = match std::fs::read(&file) {
+        let known: Known = match std::fs::read(&file) {
             Ok(text) => serde_json::from_slice(&text)
                 .map_err(|error| format!("{}: {error}", file.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Known::default(),
             Err(error) => return Err(error.into()),
         };
+        // It would never ask for the missing ones again.
+        if known.after > 0 && known.accounts.is_empty() {
+            return Err(format!("{}: the accounts are missing", file.display()).into());
+        }
         // The roots are built in: a small container has none.
         let tls = CaTlsConfig::embedded().client_config(default_provider())?;
         let http = reqwest::Client::builder()
