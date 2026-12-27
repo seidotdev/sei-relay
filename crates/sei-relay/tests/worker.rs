@@ -609,6 +609,43 @@ async fn a_day_has_an_end() {
     assert!(wrong.starts_with("HTTP/1.1 404"), "{wrong}");
 }
 
+/// Whoever has a way of their own by then does not need the relay any more.
+#[tokio::test]
+async fn a_direct_session_outlives_the_end_of_a_day() {
+    let worker = Worker::alone(free_port(), &["ACCOUNT_MESSAGES:250"]);
+    let url = &worker.url;
+    let near = |grant| Net {
+        relay_only: false,
+        ..over(url, Some(grant))
+    };
+    let space = space(1, near(certificate(1, 1))).await;
+    let device = endpoint(key(2), near(device_of(1, 2))).await;
+    let direct = dial(&device, 1, url).await.unwrap();
+    let is_direct = || direct.paths().iter().any(|p| p.is_selected() && p.is_ip());
+    timeout(secs(10), async {
+        while !is_direct() {
+            assert!(echo(&direct).await);
+        }
+    })
+    .await
+    .expect("both are on this computer");
+
+    let mut other = frames(url, key(3), &device_of(1, 3)).await;
+    ping(&mut other, 250).await;
+    assert!(ends(&mut other, secs(5)).await);
+    for endpoint in [&space, &device] {
+        let why = denied(endpoint).await;
+        assert!(why.starts_with("month-used-up: open again on "), "{why}");
+    }
+    // Longer than a way may be silent.
+    let since = Instant::now();
+    while since.elapsed() < secs(20) {
+        assert!(echo(&direct).await && is_direct());
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(direct.close_reason().is_none());
+}
+
 /// Nobody pays for a device while its Space is away, so it can send only a little.
 #[tokio::test]
 async fn a_device_alone_sends_little() {
