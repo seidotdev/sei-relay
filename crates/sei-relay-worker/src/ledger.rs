@@ -43,6 +43,8 @@ pub struct Take {
     /// The number of its object.
     pub object: String,
     pub messages: u32,
+    /// When a login is over, in milliseconds since 1970.
+    pub until: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,7 +56,7 @@ pub enum Answer {
     },
     Refused(String),
     /// Nothing was taken: it had to read who is blocked first, and whoever asks may have left
-    /// meanwhile.
+    /// meanwhile. Or the login is over.
     AskAgain,
     /// Nothing is left until this time, in milliseconds since 1970.
     UsedUp {
@@ -185,6 +187,10 @@ impl Ledger {
         let blocked = "SELECT count(*) AS n FROM blocked WHERE account = ?";
         if self.count(blocked, [(*take.account).into()])? > 0 {
             return Ok(Answer::Refused(Refusal::Blocked.code().into()));
+        }
+        // Nobody would use what it takes. From here to the end of the transaction nothing waits.
+        if take.until.is_some_and(|until| until <= now()) {
+            return Ok(Answer::AskAgain);
         }
         let day = now() / DAY;
         let limit = |name, or| {

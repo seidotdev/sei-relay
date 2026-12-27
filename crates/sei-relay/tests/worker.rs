@@ -53,7 +53,7 @@ impl Worker {
         })
     }
 
-    /// One for a single test. `more` are variables that it changes.
+    /// One for a single test. `more` are variables that it changes, or another file to run.
     fn alone(port: u16, more: &[&str]) -> Self {
         let _starting = SHARED.lock().unwrap_or_else(|failed| failed.into_inner());
         Self::start(port, more)
@@ -82,12 +82,17 @@ impl Worker {
         let output = state.path().join("output");
         let file = std::fs::File::create(&output).unwrap();
         let child = Command::new("node")
-            .args([WRANGLER, "dev", "--local", "--ip", "127.0.0.1"])
+            .args([WRANGLER, "dev", "--config", "wrangler.toml"])
+            // First, because `--var` takes all that follows.
+            .args(more.iter().flat_map(|one| match one.ends_with(".js") {
+                true => vec![*one],
+                false => vec!["--var", one],
+            }))
+            .args(["--local", "--ip", "127.0.0.1"])
             .args(["--port", &port.to_string(), "--inspector-port", "0"])
             .args(["--persist-to", state.path().to_str().unwrap()])
             .args(["--var", &format!("RELAY_URL:{url}")])
             .args(["--var", &format!("ACCOUNT_KEYS:{}", account_key())])
-            .args(more.iter().flat_map(|variable| ["--var", variable]))
             .current_dir(HERE)
             // Nothing here may use an account or report anything.
             .env_remove("CLOUDFLARE_API_TOKEN")
@@ -883,4 +888,23 @@ async fn a_login_that_gave_up_leaves_nothing_behind() {
         assert_eq!((login(one).await, login(two).await), (None, None));
     };
     tokio::join!(check(late), check(early));
+}
+
+/// Also when its time ends while the ledger has yet to hear of it.
+#[tokio::test]
+async fn a_login_whose_time_is_over_takes_nothing() {
+    // It has read the list after 8 seconds, and hears again of the login after 11.5.
+    let (list, service) = slow_service(NOTHING, 1, 4000).await;
+    let late = "../sei-relay/tests/common/late.js";
+    let more = [late, &*list, OPERATOR, "ACCOUNT_MESSAGES:250"];
+    let worker = Worker::alone(free_port(), &more);
+    let url = worker.url.clone();
+    // This client waits for as long as the relay lets it.
+    let login = async move { frames(&url, key(1), &certificate(1, 1)).await };
+    assert!(tokio::spawn(login).await.is_err());
+    assert_eq!(service.lock().unwrap().asked, 2);
+    sleep(secs(4)).await;
+    let taken = operator(&worker.url, "accounts", &OPERATOR[13..]).await;
+    assert!(taken.ends_with("[]"), "{taken}");
+    assert_eq!(refused(&worker.url, 1).await, None);
 }

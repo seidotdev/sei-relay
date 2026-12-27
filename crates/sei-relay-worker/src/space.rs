@@ -346,12 +346,13 @@ impl Space {
             .is_ok()
     }
 
-    async fn take(&self, account: String, messages: u32) -> Result<Answer> {
+    async fn take(&self, account: String, messages: u32, until: Option<u64>) -> Result<Answer> {
         let object = self.state.id().to_string();
         let take = Take {
             account,
             object,
             messages,
+            until,
         };
         let take = serde_json::to_string(&take)?;
         let mut answer = ledger::ask(ledger::stub(&self.env)?, "take", Some(&take)).await?;
@@ -382,7 +383,7 @@ impl Space {
         if left >= LOW || now() < self.not_before.get() || self.asking.replace(true) {
             return;
         }
-        let answer = self.take(account, NEXT).await;
+        let answer = self.take(account, NEXT, None).await;
         self.asking.set(false);
         match answer {
             Ok(Answer::Taken { messages, day }) => {
@@ -521,9 +522,9 @@ impl Space {
             socket.serialize_attachment(Link::Asking { end })?;
             // It may leave meanwhile, or take too long.
             let waits = || Link::of(socket).is_some_and(|link| !self.is_over(&link));
-            let mut answer = self.take(account.clone(), FIRST).await;
+            let mut answer = self.take(account.clone(), FIRST, Some(end)).await;
             if matches!(answer, Ok(Answer::AskAgain)) && waits() {
-                answer = self.take(account.clone(), FIRST).await;
+                answer = self.take(account.clone(), FIRST, Some(end)).await;
             }
             if !waits() {
                 self.end(socket);
