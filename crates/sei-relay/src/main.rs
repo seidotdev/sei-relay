@@ -30,6 +30,7 @@ mod relay;
 use clap::Parser;
 use iroh_base::{EndpointId, RelayUrl};
 use sei_relay_grant::VerifyingKey;
+use sei_relay_rules::account_key;
 use std::{
     io::Write as _,
     net::{IpAddr, SocketAddr},
@@ -146,13 +147,6 @@ impl Args {
             Some(addr)
         })
     }
-}
-
-fn account_key(text: &str) -> Result<(u8, VerifyingKey)> {
-    let (number, key) = text.split_once(':').ok_or("expected NUMBER:KEY")?;
-    let key = data_encoding::HEXLOWER_PERMISSIVE.decode(key.as_bytes())?;
-    let key = key.try_into().map_err(|_| "a key has 64 digits")?;
-    Ok((number.parse()?, VerifyingKey::from_bytes(&key)?))
 }
 
 /// Writes a line to the log. Never pass an address, an endpoint, a URL or a grant of somebody else.

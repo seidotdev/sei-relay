@@ -28,7 +28,9 @@ use iroh_relay::{
 };
 use n0_error::{AnyError, anyerr};
 use n0_future::{Sink, Stream};
-use sei_relay_grant::{PROVISIONAL_SECONDS, Verified, VerifyingKey, verify};
+use sei_relay_grant::{Verified, VerifyingKey, verify};
+pub use sei_relay_rules::Refusal;
+use sei_relay_rules::{AROUND, AWAY_SECONDS, Refusal::*, may_send, provisional_left};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -43,17 +45,11 @@ use std::{
 use tokio::time::{Instant, Sleep, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-/// How long the devices of a Space may wait for it on the relay. Refused at once, a device comes
-/// back only half a minute after its Space, because it tries less and less often.
-const AWAY: Duration = Duration::from_secs(10 * 60);
+const AWAY: Duration = Duration::from_secs(AWAY_SECONDS);
 
 /// Frames that may wait for one receiver. More of them only make everything of an account later,
 /// and take memory for receivers that do not read.
 const QUEUE: usize = 16;
-
-/// What goes around every frame on the way: 4 bytes of WebSocket, 22 of TLS and 86 of TCP, IPv6 and
-/// Ethernet. Without it, answers of a few bytes could take many times what an account may have.
-const AROUND: usize = 112;
 
 /// How long a write may take. That includes the wait for the allowance of the account, which all
 /// its connections share: too short, and many busy devices would cut each other off.
@@ -125,57 +121,6 @@ impl Drop for Seat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
-    BadGrant,
-    Expired,
-    SignInNeeded,
-    Blocked,
-    NotAllowed,
-    SpaceOffline,
-    MonthUsedUp,
-    // These end a connection before anybody has logged in.
-    WrongKeyOrUrl,
-    LoginFailed,
-    OldProtocol,
-    TooManyConnections,
-}
-
-use Refusal::*;
-const REFUSALS: [Refusal; 11] = [
-    BadGrant,
-    Expired,
-    SignInNeeded,
-    Blocked,
-    NotAllowed,
-    SpaceOffline,
-    MonthUsedUp,
-    WrongKeyOrUrl,
-    LoginFailed,
-    OldProtocol,
-    TooManyConnections,
-];
-
-impl Refusal {
-    /// `docs/interfaces.md` promises these: to clients those up to `month-used-up`, and all of them
-    /// as reasons in the totals.
-    fn code(self) -> &'static str {
-        match self {
-            BadGrant => "bad-grant",
-            Expired => "expired",
-            SignInNeeded => "sign-in-needed",
-            Blocked => "blocked",
-            NotAllowed => "not-allowed",
-            SpaceOffline => "space-offline",
-            MonthUsedUp => "month-used-up",
-            WrongKeyOrUrl => "wrong-key-or-url",
-            LoginFailed => "login-failed",
-            OldProtocol => "old-protocol",
-            TooManyConnections => "too-many-connections",
-        }
-    }
-}
-
 #[derive(Default)]
 struct State {
     spaces: HashMap<EndpointId, Arc<Space>>,
@@ -192,7 +137,7 @@ pub struct Relay {
     pub sources: Sources,
     keys: KeyCache,
     metrics: Arc<Metrics>,
-    refused: [AtomicU64; REFUSALS.len()],
+    refused: [AtomicU64; Refusal::ALL.len()],
     pub month_bytes: AtomicU64,
     /// Seconds since 1970. 0 without a block list, or when none was ever read.
     pub block_list_read: AtomicU64,
@@ -237,11 +182,7 @@ impl Relay {
         let now = now();
         let verified = grant
             .map(|grant| verify(grant, peer.as_bytes(), now, &self.account_keys))
-            .transpose()
-            .map_err(|error| match error {
-                sei_relay_grant::Error::Expired => Expired,
-                _ => BadGrant,
-            })?;
+            .transpose()?;
         // Without a grant it is a Space: only a Space may do without one.
         let id = match &verified {
             None | Some(Verified::Space { .. }) => peer,
@@ -267,10 +208,8 @@ impl Relay {
                 let space = state.spaces.get(&id).filter(|space| space.reachable());
                 let space = space.ok_or(SpaceOffline)?.clone();
                 let until = match verified {
-                    // Whoever signed it chose the end. Later than any honest one, it counts as
-                    // that: the clock of the Space may be fast.
                     Some(Verified::Provisional { expires_at, .. }) => {
-                        let left = expires_at.saturating_sub(now).min(PROVISIONAL_SECONDS);
+                        let left = provisional_left(now, expires_at);
                         Some(Instant::now() + Duration::from_secs(left))
                     }
                     _ => None,
@@ -400,7 +339,7 @@ impl Relay {
         if read > 0 {
             line("block_list_age_seconds", now().saturating_sub(read));
         }
-        for refusal in REFUSALS {
+        for refusal in Refusal::ALL {
             let name = format!("refused_total{{reason=\"{}\"}}", refusal.code());
             line(&name, self.refused[refusal as usize].load(Relaxed));
         }
@@ -527,17 +466,6 @@ impl Link {
         }
         self.wait = until.map(|until| Box::pin(sleep_until(until)));
     }
-
-    fn may_send(&self, frame: &[u8]) -> bool {
-        let Some(only) = &self.only else { return true };
-        // The type is a QUIC varint. From 0x40 on its first byte starts a longer form, which hides
-        // the type and moves what follows. No client needs that.
-        match frame.first() {
-            // Packets for the endpoint in the next 32 bytes.
-            Some(4 | 5) => frame.get(1..33) == Some(only.as_bytes()),
-            kind => kind.is_some_and(|kind| *kind < 0x40),
-        }
-    }
 }
 
 impl Stream for Link {
@@ -549,7 +477,11 @@ impl Stream for Link {
         }
         loop {
             return Poll::Ready(match ready!(Pin::new(&mut self.socket).poll_next(cx)) {
-                Some(Ok(Message::Binary(frame))) if self.may_send(&frame) => Some(Ok(frame)),
+                Some(Ok(Message::Binary(frame)))
+                    if may_send(self.only.as_ref().map(EndpointId::as_bytes), &frame) =>
+                {
+                    Some(Ok(frame))
+                }
                 // It is answered inside the WebSocket, which waits for no allowance. A browser may
                 // send one when its network changes. Whoever sends more than its share is done.
                 Some(Ok(Message::Ping(data))) => {

@@ -1,0 +1,15 @@
+[package]
+name = "sei-relay-rules"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What a Sei relay does the same way wherever it runs"
+
+[dependencies]
+data-encoding.workspace = true
+sei-relay-grant = { version = "0.1.0", path = "../sei-relay-grant" }
+
+[lints]
+workspace = true
