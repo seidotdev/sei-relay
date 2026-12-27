@@ -1,8 +1,8 @@
 //! The connections of one Space.
 //!
 //! The object sleeps between two messages, and its memory does not outlive that. What has to is in
-//! the attachment of each connection, which the platform keeps as long as the connection. The only
-//! thing that is stored is the time of the next alarm.
+//! the attachment of each connection, which the platform keeps as long as the connection. Only two
+//! times are stored: that of the next alarm, and while the Space is away, how long devices may wait.
 
 use crate::{CLAIM, Claim, Key, now, open, relay_url};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -17,6 +17,8 @@ use worker::{
     WebSocketPair, durable_object, wasm_bindgen,
 };
 
+/// The status that says that the Space is not here.
+pub const OFFLINE: u16 = 404;
 /// Connections that may be in their login at the same time, and the milliseconds each has for it.
 const LOGINS: usize = 8;
 const LOGIN_TIME: u64 = 10_000;
@@ -24,8 +26,11 @@ const LOGIN_TIME: u64 = 10_000;
 const CONNECTIONS: usize = 1000;
 /// The most bytes that a frame has, with its type. `iroh-relay` has the same limit.
 const MAX_FRAME: usize = 64 << 10;
-/// Bytes that may wait for a receiver that is slow to read.
+/// Bytes that may wait for a receiver that is slow to read, and for all of a Space together.
 const MAX_WAITING: u32 = 2 << 20;
+const MAX_WAITING_ALL: u32 = 16 << 20;
+/// Under this name is stored until when devices may wait, in milliseconds since 1970.
+const AWAY: &str = "away";
 /// Bytes a second for a Space when the variable makes no sense.
 const EGRESS: f64 = 524_288.0;
 
@@ -85,7 +90,6 @@ impl Link {
 
 struct Seat {
     number: u32,
-    is_space: bool,
     socket: WebSocket,
 }
 
@@ -121,23 +125,33 @@ pub struct Space {
     env: Env,
     /// Who has logged in. The last connection of a key gets what is for it.
     seats: RefCell<HashMap<Key, Vec<Seat>>>,
-    /// When the Space itself left, if this object remembers.
-    left: Cell<Option<u64>>,
+    /// How many of the connections are the Space itself.
+    online: Cell<usize>,
+    /// Until when devices may wait for the Space, which is not here.
+    away: Cell<Option<u64>>,
+    /// What is stored of that, if this object has looked.
+    stored: Cell<Option<Option<u64>>>,
+    /// How long they may wait, in milliseconds.
+    patience: u64,
+    /// Somebody came or left since the last look at what is due.
+    changed: Cell<bool>,
     egress: RefCell<Bucket>,
     alarm: Cell<Option<u64>>,
 }
 
 impl DurableObject for Space {
     fn new(state: State, env: Env) -> Self {
-        let rate = env.var("SPACE_EGRESS").ok();
-        let rate = rate.and_then(|rate| rate.to_string().parse::<u32>().ok());
-        let rate = rate.map_or(EGRESS, f64::from);
+        let number = |name| env.var(name).ok()?.to_string().parse::<u32>().ok();
+        let rate = number("SPACE_EGRESS").map_or(EGRESS, f64::from);
+        // Only the tests set it.
+        let patience = number("AWAY_SECONDS").map_or(AWAY_SECONDS, u64::from) * 1000;
         let mut seats: HashMap<Key, Vec<Seat>> = HashMap::new();
+        let mut online = 0;
         for socket in state.get_websockets() {
             if let Some(Link::Member(member)) = Link::of(&socket) {
+                online += usize::from(member.is_space);
                 seats.entry(member.peer).or_default().push(Seat {
                     number: member.number,
-                    is_space: member.is_space,
                     socket,
                 });
             }
@@ -149,7 +163,11 @@ impl DurableObject for Space {
             state,
             env,
             seats: seats.into(),
-            left: Cell::new(None),
+            online: Cell::new(online),
+            away: Cell::new(None),
+            stored: Cell::new(None),
+            patience,
+            changed: Cell::new(false),
             egress: RefCell::new(Bucket {
                 rate,
                 left: rate,
@@ -163,7 +181,12 @@ impl DurableObject for Space {
     async fn fetch(&self, request: Request) -> Result<Response> {
         let claim = request.headers().get(CLAIM)?.unwrap_or_default();
         let claim: Claim = serde_json::from_str(&claim)?;
-        let (logins, _) = self.sweep();
+        self.look_up().await?;
+        // Anybody can make up a Space and sign for it. Nothing is opened or stored for that.
+        if !claim.is_space && !self.reachable() {
+            return Response::error("", OFFLINE);
+        }
+        let logins = self.sweep().0;
         if logins >= LOGINS || self.state.get_websockets().len() >= CONNECTIONS {
             return Response::error("", 429);
         }
@@ -177,7 +200,8 @@ impl DurableObject for Space {
             claim,
         })?;
         server.send_with_bytes([&[CHALLENGE], &challenge[..]].concat())?;
-        self.wake_in_time().await?;
+        self.changed.set(true);
+        self.settle().await?;
         open(client)
     }
 
@@ -189,67 +213,102 @@ impl DurableObject for Space {
         let WebSocketIncomingMessage::Binary(frame) = message else {
             return Ok(());
         };
-        match Link::of(&socket) {
-            Some(link) if link.end().is_some_and(|end| end <= now()) => self.end(&socket),
-            Some(Link::Member(member)) => {
-                self.pass_on(&socket, &member, frame);
-                return Ok(());
-            }
-            Some(Link::Stranger {
+        let Some(link) = Link::of(&socket) else {
+            return Ok(());
+        };
+        self.look_up().await?;
+        match link {
+            link if self.is_over(&link) => self.end(&socket),
+            Link::Member(member) => self.pass_on(&socket, &member, frame),
+            Link::Stranger {
                 challenge, claim, ..
-            }) => self.log_in(&socket, &challenge, claim, &frame)?,
-            None => return Ok(()),
+            } => self.log_in(&socket, &challenge, claim, &frame)?,
         }
-        self.wake_in_time().await
+        self.settle().await
     }
 
     async fn websocket_close(&self, socket: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
         self.end(&socket);
-        self.wake_in_time().await
+        self.settle().await
     }
 
     async fn websocket_error(&self, socket: WebSocket, _: worker::Error) -> Result<()> {
         self.end(&socket);
-        self.wake_in_time().await
+        self.settle().await
     }
 
     async fn alarm(&self) -> Result<Response> {
         self.alarm.set(None);
-        self.wake_in_time().await?;
+        self.look_up().await?;
+        self.changed.set(true);
+        self.settle().await?;
         Response::empty()
     }
 }
 
 impl Space {
+    /// Finds out how long devices may wait, if the Space is away and this object has slept since.
+    async fn look_up(&self) -> Result<()> {
+        if self.online.get() == 0 && self.stored.get().is_none() {
+            let away = self.state.storage().get(AWAY).await?;
+            self.stored.set(Some(away));
+            self.away.set(away);
+        }
+        Ok(())
+    }
+
+    /// Whether devices may be here: with their Space, or for a while after it left.
+    fn reachable(&self) -> bool {
+        self.online.get() > 0 || self.away.get().is_some_and(|away| now() < away)
+    }
+
+    fn is_over(&self, link: &Link) -> bool {
+        let waits = matches!(link, Link::Member(member) if !member.is_space);
+        link.end().is_some_and(|end| end <= now()) || waits && !self.reachable()
+    }
+
     /// Ends the connections whose time is over. Says how many are in their login, and when the
     /// next one is over.
     fn sweep(&self) -> (usize, Option<u64>) {
-        let now = now();
         let mut logins = 0;
-        let mut next: Option<u64> = None;
+        let mut next = None;
         for socket in self.state.get_websockets() {
             let Some(link) = Link::of(&socket) else {
                 continue;
             };
-            match link.end() {
-                Some(end) if end <= now => {
-                    self.end(&socket);
-                    continue;
-                }
-                Some(end) => next = Some(next.map_or(end, |next| next.min(end))),
-                None => {}
+            if self.is_over(&link) {
+                self.end(&socket);
+                continue;
             }
+            next = earlier(next, link.end());
             logins += usize::from(matches!(link, Link::Stranger { .. }));
         }
         (logins, next)
     }
 
-    async fn wake_in_time(&self) -> Result<()> {
+    /// Does what is due after somebody came or left, stores how long devices may wait, and sets the
+    /// alarm for what is due next.
+    async fn settle(&self) -> Result<()> {
+        if !self.changed.replace(false) {
+            return Ok(());
+        }
         let (_, next) = self.sweep();
+        if !self.reachable() {
+            self.away.set(None);
+        }
+        let storage = self.state.storage();
+        let away = self.away.get();
+        if self.stored.get().unwrap_or_default() != away {
+            self.stored.set(Some(away));
+            match away {
+                Some(away) => storage.put(AWAY, away).await?,
+                None => drop(storage.delete(AWAY).await?),
+            }
+        }
+        let next = earlier(next, away);
         if self.alarm.replace(next) == next {
             return Ok(());
         }
-        let storage = self.state.storage();
         match next {
             // It takes a number as the distance from now.
             Some(end) => storage.set_alarm(end.saturating_sub(now()) as i64).await,
@@ -280,7 +339,7 @@ impl Space {
         if claim.peer.is_some_and(|named| named != *peer) {
             return refuse(Refusal::BadGrant.code());
         }
-        if !claim.is_space && !self.reachable(&claim.space) {
+        if !claim.is_space && !self.reachable() {
             return refuse(Refusal::SpaceOffline.code());
         }
         let mut all = self.seats.borrow_mut();
@@ -295,6 +354,11 @@ impl Space {
             end: claim.end,
         }))?;
         send(socket, &[WELCOME]);
+        self.changed.set(true);
+        if claim.is_space {
+            self.online.set(self.online.get() + 1);
+            self.away.set(None);
+        }
         // The older one stays open, and gets its place back when this one leaves. Closed, it would
         // come back at once, and the two would take turns.
         if let Some(seat) = before {
@@ -302,20 +366,9 @@ impl Space {
         }
         seats.push(Seat {
             number,
-            is_space: claim.is_space,
             socket: socket.clone(),
         });
         Ok(())
-    }
-
-    /// Devices may wait for their Space. The object forgets when it left if it falls asleep, and
-    /// then they have to try again.
-    fn reachable(&self, space: &Key) -> bool {
-        let seats = self.seats.borrow();
-        let here = seats
-            .get(space)
-            .is_some_and(|seats| seats.iter().any(|seat| seat.is_space));
-        here || (self.left.get()).is_some_and(|left| now() < left + AWAY_SECONDS * 1000)
     }
 
     fn pass_on(&self, socket: &WebSocket, from: &Member, mut frame: Vec<u8>) {
@@ -340,7 +393,11 @@ impl Space {
                     return;
                 };
                 // Late packets are of no use, and the memory of an object is small.
-                if to.socket.as_ref().buffered_amount() > MAX_WAITING
+                let waiting = |seat: &Seat| seat.socket.as_ref().buffered_amount();
+                let waits = waiting(to);
+                if waits > MAX_WAITING
+                    || waits > 0
+                        && seats.values().flatten().map(waiting).sum::<u32>() > MAX_WAITING_ALL
                     || !self.egress.borrow_mut().take(frame.len())
                 {
                     return;
@@ -370,13 +427,21 @@ impl Space {
                 }
             }
             if member.is_space {
-                self.left.set(Some(now()));
+                self.online.set(self.online.get() - 1);
+                if self.online.get() == 0 {
+                    self.away.set(Some(now() + self.patience));
+                }
             }
         }
+        self.changed.set(true);
         // Both fail only when it has gone already.
         socket.serialize_attachment(()).ok();
         socket.close(Some(1000), Some("")).ok();
     }
+}
+
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).min()
 }
 
 /// Whoever is about to leave cannot get a frame any more. That is no error.

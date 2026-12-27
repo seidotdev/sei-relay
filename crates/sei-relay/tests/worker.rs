@@ -193,10 +193,17 @@ async fn only_its_own_grant_lets_somebody_in() {
             "bad-grant",
         ),
         ("the grant of another device", device_of(1, 2), "bad-grant"),
-        ("a Space that is not here", for_itself, "space-offline"),
+        (
+            "a Space that is not here",
+            for_itself.clone(),
+            "space-offline",
+        ),
     ] {
         refused(what, Some(grant), reason).await;
     }
+    // It does not even get a challenge.
+    let mut made_up = knock(url, &for_itself).await.unwrap();
+    assert_eq!(frame(&mut made_up).await.unwrap(), b"\x03\x0dspace-offline");
 }
 
 /// Whoever copied the certificate of a Space cannot take its place.
@@ -318,6 +325,38 @@ async fn the_newest_connection_of_a_key_gets_what_is_for_it() {
     assert!(frame(&mut old).await.unwrap().ends_with(b"to the old one"));
 }
 
+/// The object sleeps in between, and what is stored says when their time is over.
+#[tokio::test]
+async fn devices_wait_for_their_space_and_not_for_ever() {
+    let worker = Worker::alone(free_port(), &["AWAY_SECONDS:25"]);
+    let url = &worker.url;
+    let (space, device) = (certificate(7, 1), device_of(1, 2));
+    let first = frames(url, key(1), &space).await;
+    let mut second = frames(url, key(1), &space).await;
+    let mut waiting = frames(url, key(2), &device).await;
+    drop(first);
+    second.close(None).await.unwrap();
+    let start = Instant::now();
+    sleep(secs(15)).await;
+    let _late = raw(url, key(3), Some(&device_of(1, 3))).await.unwrap();
+    // Nobody asks for anything now, so it is the alarm that ends this.
+    assert!(ends(&mut waiting, secs(15)).await);
+    let after = start.elapsed();
+    assert!(after > secs(23) && after < secs(29), "{after:?}");
+    let error = raw(url, key(2), Some(&device)).await.err().unwrap();
+    assert!(error.contains("(space-offline)"), "{error}");
+
+    // Back in time, it finds its device, and the old alarm ends nothing.
+    let space_left = frames(url, key(1), &space).await;
+    let mut waiting = frames(url, key(2), &device).await;
+    drop(space_left);
+    sleep(secs(15)).await;
+    let mut back = frames(url, key(1), &space).await;
+    sleep(secs(15)).await;
+    waiting.send(packet(&[4], 1, b"there?")).await.unwrap();
+    assert!(frame(&mut back).await.unwrap().ends_with(b"there?"));
+}
+
 /// Eight at a time, and ten seconds for each.
 #[tokio::test]
 async fn logins_that_never_finish_do_not_fill_a_space() {
@@ -353,6 +392,18 @@ async fn a_frame_has_a_greatest_size() {
         .unwrap();
     assert_eq!(frame(&mut space).await, None);
     assert!(ends(&mut device, secs(2)).await);
+    // Nor is a text one, or a big one before the login.
+    let mut device = frames(url, key(72), &device_of(71, 72)).await;
+    device.send(Message::text("hello")).await.unwrap();
+    assert!(ends(&mut device, secs(2)).await);
+    for huge in [
+        Message::binary(vec![1; 1 << 20]),
+        Message::text("a".repeat(1 << 20)),
+    ] {
+        let mut stranger = knock(url, &device_of(71, 72)).await.unwrap();
+        stranger.send(huge).await.unwrap();
+        assert!(ends(&mut stranger, secs(2)).await);
+    }
     // The same for what is no frame of a client.
     for nonsense in [&[][..], &[4, 1, 2], &[9, 1], &[6; 40], &[2]] {
         let mut device = frames(url, key(72), &device_of(71, 72)).await;

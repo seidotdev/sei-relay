@@ -104,7 +104,7 @@ async fn relay(request: Request, env: Env) -> Result<Response> {
     if !upgrade || !versions.split(',').any(|name| name.trim() == PROTOCOL) {
         return Response::error("", 400);
     }
-    match claim(grant(&request)?.as_deref(), &env)? {
+    let refusal = match claim(grant(&request)?.as_deref(), &env)? {
         Ok(claim) => {
             let headers = Headers::new();
             headers.set("Upgrade", "websocket")?;
@@ -112,19 +112,22 @@ async fn relay(request: Request, env: Env) -> Result<Response> {
             let mut init = RequestInit::new();
             init.with_headers(headers);
             let name = data_encoding::HEXLOWER.encode(&claim.space);
-            let space = env.durable_object("SPACES")?.get_by_name(&name)?;
+            let object = env.durable_object("SPACES")?.get_by_name(&name)?;
             let request = Request::new_with_init("https://space/", &init)?;
-            space.fetch_with_request(request).await
+            let answer = object.fetch_with_request(request).await?;
+            if answer.status_code() != space::OFFLINE {
+                return Ok(answer);
+            }
+            Refusal::SpaceOffline
         }
-        Err(refusal) => {
-            // The word goes where a client looks for it, in the answer to its login. That may come
-            // before the challenge.
-            let WebSocketPair { client, server } = WebSocketPair::new()?;
-            server.accept()?;
-            space::deny(&server, refusal.code());
-            open(client)
-        }
-    }
+        Err(refusal) => refusal,
+    };
+    // The word goes where a client looks for it, in the answer to its login. That may come before the
+    // challenge.
+    let WebSocketPair { client, server } = WebSocketPair::new()?;
+    server.accept()?;
+    space::deny(&server, refusal.code());
+    open(client)
 }
 
 /// The answer that turns a request into a connection.

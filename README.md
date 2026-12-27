@@ -187,11 +187,11 @@ cd crates/sei-relay-worker
 
 - `SPACE_EGRESS` is what one Space may send, in bytes a second. It counts like `--account-egress`, but
   what is beyond it is lost and does not wait. After the object slept, it starts with a full second.
-- Devices may wait ten minutes for their Space only while the object is awake. When it slept, they
-  are told `space-offline` and try again.
-- A receiver that does not read loses packets when 2 MiB wait for it.
-- Nothing is stored but the time of the next alarm. It ends logins that take more than ten seconds,
-  and connections whose provisional grant has ended.
+- A receiver that does not read loses packets when 2 MiB wait for it, or 16 MiB for its whole Space.
+- Two times are stored for a Space, and nothing else: until when its devices may wait after it left, and
+  that of the next alarm. The alarm ends whatever has lasted too long.
+- Anybody can make up a Space and sign grants for it. That wakes an object, which refuses. So limit
+  the requests from one address before they reach the Worker, with a rate limiting rule of the zone.
 
 This measures any relay. `ACCOUNT_KEY` is a private key that the relay knows, so make one for the test
 and never use that of the sign-in service. The tool prints the public key:

@@ -1,6 +1,6 @@
 # The relay as a Cloudflare Worker. README.md says how to set it up.
 name = "sei-relay"
-main = "build/index.js"
+main = "index.js"
 compatibility_date = "2026-12-01"
 
 # Only under its own name: a login is bound to that.
