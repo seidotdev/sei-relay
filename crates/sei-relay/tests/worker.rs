@@ -334,10 +334,14 @@ async fn devices_wait_for_their_space_and_not_for_ever() {
     let first = frames(url, key(1), &space).await;
     let mut second = frames(url, key(1), &space).await;
     let mut waiting = frames(url, key(2), &device).await;
+    let mut another = frames(url, key(4), &device_of(1, 4)).await;
     drop(first);
     second.close(None).await.unwrap();
     let start = Instant::now();
     sleep(secs(15)).await;
+    // The first thing that it hears after its sleep is that another one gave up.
+    another.close(None).await.unwrap();
+    assert!(!ends(&mut waiting, secs(3)).await);
     let _late = raw(url, key(3), Some(&device_of(1, 3))).await.unwrap();
     // Nobody asks for anything now, so it is the alarm that ends this.
     assert!(ends(&mut waiting, secs(15)).await);

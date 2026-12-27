@@ -228,13 +228,11 @@ impl DurableObject for Space {
     }
 
     async fn websocket_close(&self, socket: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
-        self.end(&socket);
-        self.settle().await
+        self.leave(&socket).await
     }
 
     async fn websocket_error(&self, socket: WebSocket, _: worker::Error) -> Result<()> {
-        self.end(&socket);
-        self.settle().await
+        self.leave(&socket).await
     }
 
     async fn alarm(&self) -> Result<Response> {
@@ -260,6 +258,13 @@ impl Space {
     /// Whether devices may be here: with their Space, or for a while after it left.
     fn reachable(&self) -> bool {
         self.online.get() > 0 || self.away.get().is_some_and(|away| now() < away)
+    }
+
+    async fn leave(&self, socket: &WebSocket) -> Result<()> {
+        // Before that: this may be the first thing after a sleep.
+        self.look_up().await?;
+        self.end(socket);
+        self.settle().await
     }
 
     fn is_over(&self, link: &Link) -> bool {
