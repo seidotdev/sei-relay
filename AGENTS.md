@@ -1,6 +1,6 @@
 # Sei Relay
 
-This repository owns the relay server, the sign-in service of the official relay, and the format of
+This repository owns the relay server, also as a Cloudflare Worker, the sign-in service of the official relay, and the format of
 the grants that both use. The [Sei repository](https://github.com/seidotdev/sei) owns the daemon, the
 clients and the user guide for relays.
 
@@ -15,7 +15,12 @@ clients and the user guide for relays.
   version, and relays must know it before a Space uses it.
 - **`sei-relay` builds on parts of `iroh-relay` that may change in any release**, so its version is
   exact. Before you raise it, compare `iroh-relay/tests/relay_axum.rs`, the numbers of the frame types
-  that `Link::may_send` reads, and what a connection does after its stream ends.
+  that `may_send` in `sei-relay-rules` reads, and what a connection does after its stream ends.
+  `sei-relay-worker` has the login and the frames of that protocol a second time, in `src/space.rs`.
+- **Both relays refuse with the same words and let the same frames through.** What decides that is in
+  `sei-relay-rules`, once. It reads no clock, file or network.
+- **`/ping` of the Worker stays a file** in `public`, and never becomes code. Every idle endpoint asks
+  for it about once a minute, and only files are free.
 - **The sign-in service keeps four facts about an account.** Anything else ends by itself, and in the
   tables it is an HMAC wherever that is enough. How a digest is made is a promise too: change it, and
   nobody finds their account again, and blocked people can come back.
@@ -60,8 +65,8 @@ cargo test --locked --workspace
 cargo build --locked -p sei-relay-grant --target wasm32-unknown-unknown
 ```
 
-The version of `worker` in `crates/sei-sign-in/Cargo.toml` and that of `worker-build` in its
-`wrangler.toml` must be the same.
+In `crates/sei-sign-in` and `crates/sei-relay-worker`, the version of `worker` in `Cargo.toml` and
+that of `worker-build` in `wrangler.toml` must be the same.
 
 Test what can break at a real boundary: grants, admission, limits, signing in. Do not weaken a test to make it
 pass.

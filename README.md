@@ -10,8 +10,10 @@ official one.
 | Crate | What it does |
 |---|---|
 | [`sei-relay`](crates/sei-relay/src/main.rs) | The relay. You can run one of your own. It is the same program as the official one, and it needs no Sei account |
+| [`sei-relay-worker`](crates/sei-relay-worker/src/lib.rs) | The same relay as a Cloudflare Worker. It is not complete yet |
 | [`sei-sign-in`](crates/sei-sign-in/src/lib.rs) | The sign-in service of the official relay. A relay of your own does not need it |
 | [`sei-relay-grant`](crates/sei-relay-grant/src/lib.rs) | Makes and checks the signed texts that a relay lets a Space and its devices in with. Its documentation has the exact format |
+| [`sei-relay-rules`](crates/sei-relay-rules/src/lib.rs) | What both relays do alike: the words of a refusal, and who may send to whom |
 
 Nothing is released yet: build it yourself, as below.
 
@@ -167,6 +169,38 @@ service. Run it again when the computer is gone: its address stays. It asks for 
 which [`oracle.sh`](deploy/oracle.sh) and [`setup.sh`](deploy/setup.sh) name. On another Ubuntu
 computer, `setup.sh` alone does.
 
+### The relay as a Cloudflare Worker
+
+`crates/sei-relay-worker` is the same relay without a computer. Each Space has an object of its own
+there, which sleeps while nobody sends anything. It takes the same grants and refuses with the same
+words. **It is not complete**: it has no block list, no limit for an account or a day, and no totals.
+A Space needs an account there. It does not tell devices their public address.
+
+In `crates/sei-relay-worker/wrangler.toml`, set `RELAY_URL` to the address that devices dial and
+`ACCOUNT_KEYS` to the public keys of the sign-in service. Then add the route for that address:
+
+```sh
+npm ci --ignore-scripts --prefix crates/sei-sign-in      # it has the tool for both Workers
+cd crates/sei-relay-worker
+../sei-sign-in/node_modules/.bin/wrangler deploy --route 'relay.example/*'
+```
+
+- `SPACE_EGRESS` is what one Space may send, in bytes a second. It counts like `--account-egress`, but
+  what is beyond it is lost and does not wait. After the object slept, it starts with a full second.
+- Devices may wait ten minutes for their Space only while the object is awake. When it slept, they
+  are told `space-offline` and try again.
+- A receiver that does not read loses packets when 2 MiB wait for it.
+- Nothing is stored but the time of the next alarm. It ends logins that take more than ten seconds,
+  and connections whose provisional grant has ended.
+
+This measures any relay. `ACCOUNT_KEY` is a private key that the relay knows, so make one for the test
+and never use that of the sign-in service. The tool prints the public key:
+
+```sh
+ACCOUNT_KEY=1:$(openssl rand -hex 32) cargo run --release -p sei-relay --example load -- \
+  https://relay.example --senders 4 --seconds 30 --size 1200 --rate 524288
+```
+
 ### Run it
 
 - **Find an account that harms the others.** On the computer of the relay,
@@ -188,7 +222,7 @@ computer, `setup.sh` alone does.
 
 ## Build and test
 
-You need Rust 1.91 or newer. The tests of the sign-in service run the real Worker on your computer,
+You need Rust 1.91 or newer. The tests run both real Workers on your computer, and the sign-in service
 with made-up providers. They need Node.js 22.19 or newer too, and no account anywhere.
 
 ```sh
