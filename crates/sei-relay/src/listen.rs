@@ -44,6 +44,7 @@ use axum::{
     routing::get,
     serve::IncomingStream,
 };
+use ipnet::IpNet;
 use iroh_relay::{
     http::ProtocolVersion,
     server::{QuicConfig, RelayUrls, Server as IrohServer, ServerConfig},
@@ -351,7 +352,7 @@ impl std::fmt::Debug for Peer {
 #[derive(Clone)]
 struct App {
     relay: Arc<Relay>,
-    trusted_proxies: Arc<[IpAddr]>,
+    trusted_proxies: Arc<[IpNet]>,
 }
 
 async fn serve_listener(listener: TcpListener, tls: Option<TlsAcceptor>, app: App, time: Duration) {
@@ -383,7 +384,7 @@ async fn serve_listener(listener: TcpListener, tls: Option<TlsAcceptor>, app: Ap
                     continue;
                 };
                 let ip = from.ip().to_canonical();
-                let slot = if app.trusted_proxies.contains(&ip) {
+                let slot = if app.trusted_proxies.iter().any(|net| net.contains(&ip)) {
                     None
                 } else {
                     let Some(slot) = app.relay.sources.enter(ip) else {

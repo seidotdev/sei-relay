@@ -58,8 +58,8 @@ Good to know:
   entry, also when they pair for the first time. A Space that moved to another computer has a new
   endpoint.
 - **In a trusted network** you can leave TLS out: `--url http://192.168.1.5:3340 --http 0.0.0.0:3340`.
-- **Behind a proxy that does TLS**, listen with `--http` and name the address of the proxy with
-  `--trusted-proxy`. The proxy must pass WebSockets on and add the address of the client to
+- **Behind a proxy that does TLS**, listen with `--http` and name the address or the network of the
+  proxy with `--trusted-proxy`. The proxy must pass WebSockets on and add the address of the client to
   `X-Forwarded-For`. It cannot pass the UDP port on: give the relay the certificate for `--quic`.
 - **After you renew the certificate**, start the relay again. That takes about a second, and open
   sessions go on.

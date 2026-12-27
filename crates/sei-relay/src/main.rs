@@ -28,6 +28,7 @@ mod month;
 mod relay;
 
 use clap::Parser;
+use ipnet::IpNet;
 use iroh_base::{EndpointId, RelayUrl};
 use sei_relay_grant::VerifyingKey;
 use sei_relay_rules::account_key;
@@ -70,9 +71,10 @@ pub struct Args {
     tls_cert: Option<PathBuf>,
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
-    /// A proxy in front of this relay (repeatable). Its `X-Forwarded-For` says who connects.
-    #[arg(long = "trusted-proxy")]
-    trusted_proxies: Vec<IpAddr>,
+    /// The address or the network of a proxy in front of this relay (repeatable). Its
+    /// `X-Forwarded-For` says who connects.
+    #[arg(long = "trusted-proxy", value_name = "ADDRESS[/BITS]", value_parser = network)]
+    trusted_proxies: Vec<IpNet>,
 
     /// Serve only this Space and its devices (repeatable). [default: every Space]
     #[arg(long = "allow-space")]
@@ -123,6 +125,13 @@ pub struct Args {
     /// Seconds that open connections get to end by themselves when the relay stops.
     #[arg(long, default_value_t = 1)]
     drain_seconds: u64,
+}
+
+fn network(text: &str) -> Result<IpNet> {
+    match text.parse::<IpAddr>() {
+        Ok(ip) => Ok(ip.into()),
+        Err(_) => Ok(text.parse()?),
+    }
 }
 
 impl Args {

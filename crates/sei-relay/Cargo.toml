@@ -12,6 +12,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 data-encoding.workspace = true
+ipnet = "2"
 iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"] }
 # Exact: this builds on parts of it that may change in any release.
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "tls-ring-ml-kem"] }

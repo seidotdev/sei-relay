@@ -14,7 +14,7 @@ use sei_relay_grant::{PROVISIONAL_SECONDS, device_grant, provisional_grant, spac
 use std::{
     net::IpAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -652,7 +652,7 @@ async fn strangers_cannot_fill_the_relay() {
 /// Behind a proxy everybody comes from one address, so the relay counts those that it names.
 #[tokio::test]
 async fn a_proxy_does_not_share_one_allowance_among_all() {
-    let (relay, url) = plain(&["--ip-connections", "1", "--trusted-proxy", "127.0.0.1"]).await;
+    let (relay, url) = plain(&["--ip-connections", "1", "--trusted-proxy", "127.0.0.0/24"]).await;
     let ask = async |from: &str| {
         let mut request = format!("{url}relay")
             .replace("http", "ws")
