@@ -538,7 +538,7 @@ async fn a_relay_starts_without_the_sign_in_service_once_it_has_read_the_list() 
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("blocked.json");
     let nobody = format!("http://127.0.0.1:{}/blocked", free_port());
-    let refuses = async |why: &str| {
+    let refuses = async |why: &str, says: &str| {
         let key = account_key();
         let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_sei-relay"))
             .args(["--url", "http://127.0.0.1:1", "--http", "127.0.0.1:0"])
@@ -549,11 +549,16 @@ async fn a_relay_starts_without_the_sign_in_service_once_it_has_read_the_list() 
             .output();
         let run = tokio::time::timeout(secs(20), run).await;
         let run = run.unwrap_or_else(|_| panic!("it started: {why}")).unwrap();
-        assert!(!run.status.success(), "{why}");
+        let error = String::from_utf8(run.stderr).unwrap();
+        assert!(
+            !run.status.success() && error.contains(says),
+            "{why}: {error}"
+        );
     };
-    refuses("it never read the list").await;
+    let unread = "cannot read the block list";
+    refuses("it never read the list", unread).await;
 
-    let (list, _answers) = sign_in_service().await;
+    let (list, answers) = sign_in_service().await;
     let (relay, _) = with_accounts(state.path(), &["--block-list", &list]).await;
     relay.stop().await;
     let (relay, url) = with_accounts(state.path(), &["--block-list", &nobody]).await;
@@ -561,21 +566,35 @@ async fn a_relay_starts_without_the_sign_in_service_once_it_has_read_the_list() 
     relay.stop().await;
 
     let account = data_encoding::HEXLOWER.encode(&[1; 16]);
-    for (why, text) in [
-        ("cut off", r#"{"after":0,"acc"#.to_owned()),
-        ("no time", r#"{"after":0,"accounts":[]}"#.to_owned()),
-        (
-            "only the first part of the list was read",
-            format!(r#"{{"after":1,"accounts":["{account}"],"read":0}}"#),
-        ),
+    let part = format!(r#""after":1,"accounts":["{account}"]"#);
+    for (why, text, says) in [
+        ("cut off", r#"{"after":0,"acc"#.to_owned(), "blocked.json"),
         (
             "the accounts are gone",
             format!(r#"{{"after":41,"accounts":[],"read":{}}}"#, now()),
+            "the accounts are missing",
         ),
+        ("no time", r#"{"after":0,"accounts":[]}"#.to_owned(), unread),
+        (
+            "only the first part",
+            format!("{{{part},\"read\":0}}"),
+            unread,
+        ),
+        // An older relay did not note when it had read the whole list.
+        ("an older file", format!("{{{part}}}"), unread),
     ] {
         std::fs::write(&file, text).unwrap();
-        refuses(why).await;
+        refuses(why, says).await;
     }
+    // Once the rest is read it goes on, and whoever was blocked stays so.
+    for list in [&list, &nobody] {
+        let (relay, url) = with_accounts(state.path(), &["--block-list", list]).await;
+        let error = raw(&url, key(1), Some(&certificate(1, 1))).await;
+        assert!(error.unwrap_err().contains("(blocked)"));
+        raw(&url, key(3), Some(&certificate(2, 3))).await.unwrap();
+        relay.stop().await;
+    }
+    assert_eq!(answers.lock().unwrap().1.last().unwrap(), "after=1");
 }
 
 /// The loopback interface stands in for the one to the internet.
