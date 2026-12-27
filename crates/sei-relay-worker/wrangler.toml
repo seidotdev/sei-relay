@@ -27,10 +27,14 @@ html_handling = "none"
 name = "SPACES"
 class_name = "Space"
 
+[[durable_objects.bindings]]
+name = "LEDGER"
+class_name = "Ledger"
+
 # The Free plan has only objects of this kind.
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["Space"]
+new_sqlite_classes = ["Space", "Ledger"]
 
 [vars]
 # The address of this relay as devices write it. A device that uses any other address is refused.
@@ -39,3 +43,9 @@ RELAY_URL = "https://relay.example"
 ACCOUNT_KEYS = "1:0000000000000000000000000000000000000000000000000000000000000000"
 # Bytes a second that the relay sends for one Space. 0 means no limit.
 SPACE_EGRESS = "524288"
+# Who is blocked, from the sign-in service. Without it, nobody is.
+# BLOCK_LIST = "https://id.example/v1/blocked"
+# Messages a day that the relay takes, for everybody and for one account. 20 of them count as one of
+# the 100,000 requests that the Free plan gives all objects of an account.
+RELAY_MESSAGES = "1200000"
+ACCOUNT_MESSAGES = "120000"

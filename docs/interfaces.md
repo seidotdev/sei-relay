@@ -130,7 +130,7 @@ after a colon.
 | `sign-in-needed` | This relay wants a Space certificate |
 | `blocked` | The account of this Space is blocked. Its devices get `space-offline` |
 | `not-allowed` | This relay serves only certain Spaces, and this is not one |
-| `month-used-up: open again on 2027-01-01` | The relay is closed until that day (UTC) |
+| `month-used-up: open again on 2027-01-01` | The relay is closed until that day (UTC), or it is for this account |
 | `signature invalid` | The login is for another address: add the one that was dialed with `--url` |
 
 A connection beyond a limit for its source address is closed without a reason, or gets the HTTP

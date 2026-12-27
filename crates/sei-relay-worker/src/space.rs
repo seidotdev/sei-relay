@@ -2,9 +2,16 @@
 //!
 //! The object sleeps between two messages, and its memory does not outlive that. What has to is in
 //! the attachment of each connection, which the platform keeps as long as the connection. Only two
-//! times are stored: that of the next alarm, and while the Space is away, how long devices may wait.
+//! times are stored: that of the next alarm, and how long the Space is away.
+//!
+//! Every message costs something, so the Space takes some from the ledger before anybody may send.
+//! One connection holds what is left, and it is lost with that connection.
 
-use crate::{CLAIM, Claim, Key, now, open, relay_url};
+use crate::{
+    CLAIM, Claim, Key,
+    ledger::{self, Answer, DAY, Take, used_up},
+    now, open, relay_url,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sei_relay_rules::{AROUND, AWAY_SECONDS, Refusal, may_send};
 use serde::{Deserialize, Serialize};
@@ -17,8 +24,8 @@ use worker::{
     WebSocketPair, durable_object, wasm_bindgen,
 };
 
-/// The status that says that the Space is not here.
-pub const OFFLINE: u16 = 404;
+/// The status that goes with the reason why a client does not get in.
+pub const REFUSED: u16 = 404;
 /// Connections that may be in their login at the same time, and the milliseconds each has for it.
 const LOGINS: usize = 8;
 const LOGIN_TIME: u64 = 10_000;
@@ -29,7 +36,16 @@ const MAX_FRAME: usize = 64 << 10;
 /// Bytes that may wait for a receiver that is slow to read, and for all of a Space together.
 const MAX_WAITING: u32 = 2 << 20;
 const MAX_WAITING_ALL: u32 = 16 << 20;
-/// Under this name is stored until when devices may wait, in milliseconds since 1970.
+/// Messages that a Space takes at first, and then each time when fewer than `LOW` are left. The first
+/// are fewer, because a connection that breaks loses them.
+const FIRST: u32 = 250;
+const NEXT: u32 = 2000;
+const LOW: u32 = 100;
+/// Messages that a device may send while its Space, which pays for them, is away.
+const ALONE: u32 = 100;
+/// Milliseconds between two questions to a ledger that does not answer.
+const PAUSE: u64 = 5000;
+/// Under this name is stored how long the Space is away.
 const AWAY: &str = "away";
 /// Bytes a second for a Space when the variable makes no sense.
 const EGRESS: f64 = 524_288.0;
@@ -60,6 +76,10 @@ enum Link {
         end: u64,
         claim: Claim,
     },
+    /// It has, and waits for what the ledger says.
+    Asking {
+        end: u64,
+    },
     Member(Member),
 }
 
@@ -69,10 +89,23 @@ struct Member {
     peer: Key,
     #[serde(with = "serde_bytes")]
     space: Key,
-    is_space: bool,
+    /// Only a Space has one.
+    account: Option<String>,
+    /// Messages that may still come: to a Space for everybody here, to a device while it is alone.
+    left: u32,
+    /// The day of the ledger that they are from.
+    day: u64,
     /// Counts up over the connections of a key.
     number: u32,
     end: Option<u64>,
+}
+
+/// Until when the Space is away, in milliseconds since 1970.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Away {
+    until: u64,
+    /// Nobody gets in before that. Otherwise devices may wait for the Space.
+    used_up: bool,
 }
 
 impl Link {
@@ -82,14 +115,14 @@ impl Link {
 
     fn end(&self) -> Option<u64> {
         match self {
-            Self::Stranger { end, .. } => Some(*end),
+            Self::Stranger { end, .. } | Self::Asking { end } => Some(*end),
             Self::Member(member) => member.end,
         }
     }
 }
 
 struct Seat {
-    number: u32,
+    member: Member,
     socket: WebSocket,
 }
 
@@ -127,12 +160,14 @@ pub struct Space {
     seats: RefCell<HashMap<Key, Vec<Seat>>>,
     /// How many of the connections are the Space itself.
     online: Cell<usize>,
-    /// Until when devices may wait for the Space, which is not here.
-    away: Cell<Option<u64>>,
+    away: Cell<Option<Away>>,
     /// What is stored of that, if this object has looked.
-    stored: Cell<Option<Option<u64>>>,
+    stored: Cell<Option<Option<Away>>>,
     /// How long they may wait, in milliseconds.
     patience: u64,
+    /// The Space asks the ledger, or may not ask before this time.
+    asking: Cell<bool>,
+    not_before: Cell<u64>,
     /// Somebody came or left since the last look at what is due.
     changed: Cell<bool>,
     egress: RefCell<Bucket>,
@@ -149,15 +184,13 @@ impl DurableObject for Space {
         let mut online = 0;
         for socket in state.get_websockets() {
             if let Some(Link::Member(member)) = Link::of(&socket) {
-                online += usize::from(member.is_space);
-                seats.entry(member.peer).or_default().push(Seat {
-                    number: member.number,
-                    socket,
-                });
+                online += usize::from(member.account.is_some());
+                let seats = seats.entry(member.peer).or_default();
+                seats.push(Seat { member, socket });
             }
         }
         for seats in seats.values_mut() {
-            seats.sort_by_key(|seat| seat.number);
+            seats.sort_by_key(|seat| seat.member.number);
         }
         Self {
             state,
@@ -167,6 +200,8 @@ impl DurableObject for Space {
             away: Cell::new(None),
             stored: Cell::new(None),
             patience,
+            asking: Cell::new(false),
+            not_before: Cell::new(0),
             changed: Cell::new(false),
             egress: RefCell::new(Bucket {
                 rate,
@@ -177,14 +212,19 @@ impl DurableObject for Space {
         }
     }
 
-    /// A new connection, whose grant is good.
+    /// A new connection, whose grant is good. Or the ledger says that all have to go.
     async fn fetch(&self, request: Request) -> Result<Response> {
+        if request.path() == "/end" {
+            self.end_all(None);
+            self.settle().await?;
+            return Response::ok("");
+        }
         let claim = request.headers().get(CLAIM)?.unwrap_or_default();
         let claim: Claim = serde_json::from_str(&claim)?;
         self.look_up().await?;
         // Anybody can make up a Space and sign for it. Nothing is opened or stored for that.
-        if !claim.is_space && !self.reachable() {
-            return Response::error("", OFFLINE);
+        if let Some(why) = self.refusal(&claim) {
+            return Response::error(why, REFUSED);
         }
         let logins = self.sweep().0;
         if logins >= LOGINS || self.state.get_websockets().len() >= CONNECTIONS {
@@ -219,10 +259,18 @@ impl DurableObject for Space {
         self.look_up().await?;
         match link {
             link if self.is_over(&link) => self.end(&socket),
-            Link::Member(member) => self.pass_on(&socket, &member, frame),
+            Link::Asking { .. } => self.end(&socket),
+            Link::Member(member) => {
+                if self.pay(&member) {
+                    self.pass_on(&socket, &member, frame);
+                } else if self.online.get() == 0 {
+                    self.end(&socket);
+                }
+                self.renew(&member.space).await;
+            }
             Link::Stranger {
                 challenge, claim, ..
-            } => self.log_in(&socket, &challenge, claim, &frame)?,
+            } => self.log_in(&socket, &challenge, claim, &frame).await?,
         }
         self.settle().await
     }
@@ -257,7 +305,108 @@ impl Space {
 
     /// Whether devices may be here: with their Space, or for a while after it left.
     fn reachable(&self) -> bool {
-        self.online.get() > 0 || self.away.get().is_some_and(|away| now() < away)
+        let waits = |away: Away| !away.used_up && now() < away.until;
+        self.online.get() > 0 || self.away.get().is_some_and(waits)
+    }
+
+    /// Why somebody with this grant does not get in, if that is known without the ledger.
+    fn refusal(&self, claim: &Claim) -> Option<String> {
+        match self.away.get() {
+            Some(away) if away.used_up && now() < away.until => Some(used_up(away.until)),
+            _ if claim.account.is_some() || self.reachable() => None,
+            _ => Some(Refusal::SpaceOffline.code().into()),
+        }
+    }
+
+    /// Takes one message from what is left. Says whether there was one.
+    fn pay(&self, from: &Member) -> bool {
+        let mut all = self.seats.borrow_mut();
+        let seat = if self.online.get() > 0 {
+            let seats = all.get_mut(&from.space);
+            seats.and_then(|seats| seats.iter_mut().rfind(|seat| seat.member.account.is_some()))
+        } else {
+            let seats = all.get_mut(&from.peer);
+            seats.and_then(|seats| {
+                seats
+                    .iter_mut()
+                    .find(|seat| seat.member.number == from.number)
+            })
+        };
+        let Some(Seat { member, socket }) = seat else {
+            return false;
+        };
+        let over = member.account.is_some() && member.day != now() / DAY;
+        if member.left == 0 || over {
+            return false;
+        }
+        member.left -= 1;
+        // Each time, because the object may sleep after any message.
+        socket
+            .serialize_attachment(Link::Member(member.clone()))
+            .is_ok()
+    }
+
+    async fn take(&self, account: String, messages: u32) -> Result<Answer> {
+        let object = self.state.id().to_string();
+        let take = Take {
+            account,
+            object,
+            messages,
+        };
+        let take = serde_json::to_string(&take)?;
+        let mut answer = ledger::ask(ledger::stub(&self.env)?, "take", Some(&take)).await?;
+        answer.json().await
+    }
+
+    /// Takes more from the ledger when little is left. Messages go on while it asks.
+    async fn renew(&self, space: &Key) {
+        let holder = |all: &mut HashMap<Key, Vec<Seat>>, more: Option<(u32, u64)>| {
+            let seats = all.get_mut(space)?;
+            let Seat { member, socket } = seats
+                .iter_mut()
+                .rfind(|seat| seat.member.account.is_some())?;
+            if member.day != now() / DAY {
+                member.left = 0;
+            }
+            if let Some((messages, day)) = more {
+                member.left += messages;
+                member.day = day;
+                let link = Link::Member(member.clone());
+                socket.serialize_attachment(link).ok();
+            }
+            Some((member.account.clone()?, member.left))
+        };
+        let Some((account, left)) = holder(&mut self.seats.borrow_mut(), None) else {
+            return;
+        };
+        if left >= LOW || now() < self.not_before.get() || self.asking.replace(true) {
+            return;
+        }
+        let answer = self.take(account, NEXT).await;
+        self.asking.set(false);
+        match answer {
+            Ok(Answer::Taken { messages, day }) => {
+                holder(&mut self.seats.borrow_mut(), Some((messages, day)));
+            }
+            Ok(Answer::UsedUp { until }) => self.end_all(Some(until)),
+            Ok(Answer::Refused(_)) => self.end_all(None),
+            Err(error) => {
+                worker::console_error!("the ledger does not answer: {error}");
+                self.not_before.set(now() + PAUSE);
+            }
+        }
+    }
+
+    /// Ends every connection. With `until` nobody gets in before that time.
+    fn end_all(&self, until: Option<u64>) {
+        for socket in self.state.get_websockets() {
+            self.end(&socket);
+        }
+        self.away.set(until.map(|until| Away {
+            until,
+            used_up: true,
+        }));
+        self.changed.set(true);
     }
 
     async fn leave(&self, socket: &WebSocket) -> Result<()> {
@@ -268,7 +417,7 @@ impl Space {
     }
 
     fn is_over(&self, link: &Link) -> bool {
-        let waits = matches!(link, Link::Member(member) if !member.is_space);
+        let waits = matches!(link, Link::Member(member) if member.account.is_none());
         link.end().is_some_and(|end| end <= now()) || waits && !self.reachable()
     }
 
@@ -286,7 +435,7 @@ impl Space {
                 continue;
             }
             next = earlier(next, link.end());
-            logins += usize::from(matches!(link, Link::Stranger { .. }));
+            logins += usize::from(!matches!(link, Link::Member(_)));
         }
         (logins, next)
     }
@@ -298,7 +447,7 @@ impl Space {
             return Ok(());
         }
         let (_, next) = self.sweep();
-        if !self.reachable() {
+        if self.away.get().is_some_and(|away| away.until <= now()) {
             self.away.set(None);
         }
         let storage = self.state.storage();
@@ -307,10 +456,15 @@ impl Space {
             self.stored.set(Some(away));
             match away {
                 Some(away) => storage.put(AWAY, away).await?,
-                None => drop(storage.delete(AWAY).await?),
+                None => {
+                    storage.delete(AWAY).await?;
+                    if self.online.get() == 0 {
+                        self.tell_the_ledger().await;
+                    }
+                }
             }
         }
-        let next = earlier(next, away);
+        let next = earlier(next, away.map(|away| away.until));
         if self.alarm.replace(next) == next {
             return Ok(());
         }
@@ -321,8 +475,20 @@ impl Space {
         }
     }
 
+    /// Nobody is here any more. The ledger forgets this object after a day if it does not hear it.
+    async fn tell_the_ledger(&self) {
+        let object = self.state.id().to_string();
+        let told = match ledger::stub(&self.env) {
+            Ok(stub) => ledger::ask(stub, "left", Some(&object)).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = told {
+            worker::console_error!("the ledger does not hear: {error}");
+        }
+    }
+
     /// The second half of a login: the answer to the challenge.
-    fn log_in(
+    async fn log_in(
         &self,
         socket: &WebSocket,
         challenge: &[u8; 16],
@@ -344,23 +510,53 @@ impl Space {
         if claim.peer.is_some_and(|named| named != *peer) {
             return refuse(Refusal::BadGrant.code());
         }
-        if !claim.is_space && !self.reachable() {
-            return refuse(Refusal::SpaceOffline.code());
+        if let Some(why) = self.refusal(&claim) {
+            return refuse(&why);
+        }
+        let (mut left, mut day) = (ALONE, 0);
+        if let Some(account) = &claim.account {
+            let end = now() + LOGIN_TIME;
+            socket.serialize_attachment(Link::Asking { end })?;
+            let answer = self.take(account.clone(), FIRST).await;
+            // It may have left meanwhile.
+            if !matches!(Link::of(socket), Some(Link::Asking { .. })) {
+                return Ok(());
+            }
+            (left, day) = match answer {
+                Ok(Answer::Taken { messages, day }) => (messages, day),
+                Ok(Answer::Refused(why)) => return refuse(&why),
+                Ok(Answer::UsedUp { until }) => {
+                    // First the reason: a client without one tries again soon.
+                    refuse(&used_up(until))?;
+                    if self.online.get() == 0 {
+                        self.end_all(Some(until));
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    // No reason: the client shall try again soon.
+                    worker::console_error!("the ledger does not answer: {error}");
+                    self.end(socket);
+                    return Ok(());
+                }
+            };
         }
         let mut all = self.seats.borrow_mut();
         let seats = all.entry(*peer).or_default();
         let before = seats.last();
-        let number = before.map_or(0, |seat| seat.number + 1);
-        socket.serialize_attachment(Link::Member(Member {
+        let member = Member {
             peer: *peer,
             space: claim.space,
-            is_space: claim.is_space,
-            number,
+            account: claim.account,
+            left,
+            day,
+            number: before.map_or(0, |seat| seat.member.number + 1),
             end: claim.end,
-        }))?;
+        };
+        socket.serialize_attachment(Link::Member(member.clone()))?;
         send(socket, &[WELCOME]);
         self.changed.set(true);
-        if claim.is_space {
+        if member.account.is_some() {
             self.online.set(self.online.get() + 1);
             self.away.set(None);
         }
@@ -369,15 +565,13 @@ impl Space {
         if let Some(seat) = before {
             send(&seat.socket, &[STATUS, REPLACED]);
         }
-        seats.push(Seat {
-            number,
-            socket: socket.clone(),
-        });
+        let socket = socket.clone();
+        seats.push(Seat { member, socket });
         Ok(())
     }
 
     fn pass_on(&self, socket: &WebSocket, from: &Member, mut frame: Vec<u8>) {
-        let only = (!from.is_space).then_some(&from.space);
+        let only = from.account.is_none().then_some(&from.space);
         // A type of two bytes or more is dropped. Whatever else makes no sense ends the connection.
         match (frame.first(), frame.len()) {
             (Some(0x40..), ..=MAX_FRAME) => {}
@@ -421,8 +615,8 @@ impl Space {
         if let Some(Link::Member(member)) = Link::of(socket) {
             let mut all = self.seats.borrow_mut();
             if let Some(seats) = all.get_mut(&member.peer) {
-                let last = seats.last().map(|seat| seat.number);
-                seats.retain(|seat| seat.number != member.number);
+                let last = seats.last().map(|seat| seat.member.number);
+                seats.retain(|seat| seat.member.number != member.number);
                 match seats.last() {
                     Some(seat) if last == Some(member.number) => {
                         send(&seat.socket, &[STATUS, HEALTHY]);
@@ -431,10 +625,13 @@ impl Space {
                     None => drop(all.remove(&member.peer)),
                 }
             }
-            if member.is_space {
+            if member.account.is_some() {
                 self.online.set(self.online.get() - 1);
                 if self.online.get() == 0 {
-                    self.away.set(Some(now() + self.patience));
+                    self.away.set(Some(Away {
+                        until: now() + self.patience,
+                        used_up: false,
+                    }));
                 }
             }
         }

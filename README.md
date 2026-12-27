@@ -173,8 +173,8 @@ computer, `setup.sh` alone does.
 
 `crates/sei-relay-worker` is the same relay without a computer. Each Space has an object of its own
 there, which sleeps while nobody sends anything. It takes the same grants and refuses with the same
-words. **It is not complete**: it has no block list, no limit for an account or a day, and no totals.
-A Space needs an account there. It does not tell devices their public address.
+words. A Space needs an account there. It does not tell devices their public address, and it has no
+totals: the platform counts requests and errors.
 
 In `crates/sei-relay-worker/wrangler.toml`, set `RELAY_URL` to the address that devices dial and
 `ACCOUNT_KEYS` to the public keys of the sign-in service. Then add the route for that address:
@@ -188,10 +188,26 @@ cd crates/sei-relay-worker
 - `SPACE_EGRESS` is what one Space may send, in bytes a second. It counts like `--account-egress`, but
   what is beyond it is lost and does not wait. After the object slept, it starts with a full second.
 - A receiver that does not read loses packets when 2 MiB wait for it, or 16 MiB for its whole Space.
-- Two times are stored for a Space, and nothing else: until when its devices may wait after it left, and
-  that of the next alarm. The alarm ends whatever has lasted too long.
+- Two times are stored for a Space, and nothing else: until when it is away, and that of the next
+  alarm. The alarm ends whatever has lasted too long.
+- One more object, the ledger, stores what each account took on a day, for a week, and who is blocked.
+  While a Space is here, it also has the number of its object and the account.
+- `RELAY_MESSAGES` and `ACCOUNT_MESSAGES` are what all accounts and one account may take on a day (UTC).
+  Spaces take 250 at first and then 2000 each time, so the ledger shows more than was used. Whoever has
+  nothing left is told `month-used-up` with the next day. A login, an alarm and a question to the
+  ledger cost requests of their own, which these numbers do not have in them.
+- `BLOCK_LIST` is where the sign-in service has its block list. The ledger asks once a minute while
+  somebody is here, and before the first Space gets in. When it gets no answer, who is blocked stays so.
 - Anybody can make up a Space and sign grants for it. That wakes an object, which refuses. So limit
   the requests from one address before they reach the Worker, with a rate limiting rule of the zone.
+
+`OPERATOR_KEY` is a secret of at least 32 characters. Whoever has it can ask what each account took, and
+send everybody off, for example after the address leads to another relay:
+
+```sh
+curl -X POST -H "Authorization: Bearer $OPERATOR_KEY" https://relay.example/operator/accounts
+curl -X POST -H "Authorization: Bearer $OPERATOR_KEY" https://relay.example/operator/end
+```
 
 This measures any relay. `ACCOUNT_KEY` is a private key that the relay knows, so make one for the test
 and never use that of the sign-in service. The tool prints the public key:

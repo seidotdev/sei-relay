@@ -414,3 +414,26 @@ pub async fn http(addr: &str, request: &str) -> String {
         .ok();
     String::from_utf8_lossy(&answer).into_owned()
 }
+
+pub type Answers = Arc<Mutex<(Option<String>, Vec<String>)>>;
+
+/// Stands in for the sign-in service: gives `.0` as an answer once, and notes what was asked.
+pub async fn sign_in_service() -> (String, Answers) {
+    let answers = Answers::default();
+    let seen = answers.clone();
+    let router = axum::Router::new().route(
+        "/blocked",
+        axum::routing::get(async move |uri: axum::http::Uri| {
+            let mut answers = seen.lock().unwrap();
+            answers.1.push(uri.query().unwrap_or_default().to_owned());
+            answers
+                .0
+                .take()
+                .unwrap_or_else(|| r#"{"blocked":[]}"#.into())
+        }),
+    );
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/blocked", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, router).await });
+    (url, answers)
+}

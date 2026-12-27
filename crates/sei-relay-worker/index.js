@@ -2,6 +2,8 @@
 // Worker, which all objects on a computer may share.
 import Entry, { Space as Inner } from "./build/index.js";
 
+export { Ledger } from "./build/index.js";
+
 export default Entry;
 
 /** The most bytes that a frame has, like `MAX_FRAME` in `space.rs`. */

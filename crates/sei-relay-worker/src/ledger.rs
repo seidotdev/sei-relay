@@ -1,0 +1,301 @@
+//! The one object that knows what every account has used today, and who is blocked.
+//!
+//! A Space takes messages from here before it uses them, so the limits of a day hold for all
+//! Spaces together. Days are those of UTC, because the allowance of the platform is.
+//!
+//! It does not store which Space an account has, only the platform's own number of its object,
+//! and that no longer than the Space or its devices are here.
+
+use crate::now;
+use sei_relay_rules::Refusal;
+use serde::{Deserialize, Serialize};
+use worker::{
+    DurableObject, Env, Fetch, Method, Request, RequestInit, Response, Result, SqlStorage,
+    SqlStorageValue, State, Stub, durable_object, js_sys, wasm_bindgen,
+};
+
+/// Milliseconds.
+pub const DAY: u64 = 24 * 60 * 60 * 1000;
+const POLL: i64 = 60 * 1000;
+/// How many days it keeps what was used.
+const KEPT: u64 = 7;
+/// Messages a day when the variables make no sense.
+const RELAY: u32 = 1_200_000;
+const ACCOUNT: u32 = 120_000;
+
+/// Whose use a row counts when it is that of all accounts.
+const ALL: &str = "";
+
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS spent (day INTEGER, account TEXT, messages INTEGER NOT NULL,
+  PRIMARY KEY (day, account)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS here (object TEXT PRIMARY KEY, account TEXT NOT NULL, day INTEGER NOT NULL)
+  WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS blocked (number INTEGER PRIMARY KEY, account TEXT NOT NULL);
+";
+
+/// What a Space asks for.
+#[derive(Serialize, Deserialize)]
+pub struct Take {
+    pub account: String,
+    /// The number of its object.
+    pub object: String,
+    pub messages: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Answer {
+    /// So many messages, on this day.
+    Taken {
+        messages: u32,
+        day: u64,
+    },
+    Refused(String),
+    /// Nothing is left until this time, in milliseconds since 1970.
+    UsedUp {
+        until: u64,
+    },
+}
+
+/// What a client gets to read when nothing is left before `until`.
+pub fn used_up(until: u64) -> String {
+    let date = js_sys::Date::new(&(until as f64).into()).to_iso_string();
+    let date = String::from(date);
+    let word = Refusal::MonthUsedUp.code();
+    format!("{word}: open again on {}", &date[..10])
+}
+
+/// Asks an object that `path` be done.
+pub async fn ask(stub: Stub, path: &str, body: Option<&str>) -> Result<Response> {
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(body.map(Into::into));
+    let request = Request::new_with_init(&format!("https://object/{path}"), &init)?;
+    let answer = stub.fetch_with_request(request).await?;
+    if answer.status_code() == 200 {
+        return Ok(answer);
+    }
+    Err(format!("an object answers {}", answer.status_code()).into())
+}
+
+pub fn stub(env: &Env) -> Result<Stub> {
+    env.durable_object("LEDGER")?.get_by_name("ledger")
+}
+
+#[derive(Deserialize)]
+struct Page {
+    blocked: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    number: i64,
+    account: String,
+}
+
+#[derive(Deserialize)]
+struct Number {
+    n: i64,
+}
+
+#[derive(Deserialize)]
+struct Text {
+    t: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Spent {
+    day: u64,
+    account: String,
+    messages: u64,
+}
+
+#[durable_object]
+pub struct Ledger {
+    state: State,
+    env: Env,
+    sql: SqlStorage,
+}
+
+impl DurableObject for Ledger {
+    fn new(state: State, env: Env) -> Self {
+        let sql = state.storage().sql();
+        sql.exec(TABLES, None).expect("the tables can be made");
+        Self { state, env, sql }
+    }
+
+    async fn fetch(&self, mut request: Request) -> Result<Response> {
+        match request.path().as_str() {
+            "/take" => Response::from_json(&self.take(request.json().await?).await?),
+            // The number of an object where nobody is any more.
+            "/left" => {
+                self.run(
+                    "DELETE FROM here WHERE object = ?",
+                    [request.text().await?.into()],
+                )?;
+                Response::ok("")
+            }
+            "/accounts" => {
+                let all = "SELECT day, account, messages FROM spent ORDER BY day, messages DESC";
+                Response::from_json(&self.sql.exec(all, None)?.to_array::<Spent>()?)
+            }
+            "/end" => {
+                self.end(self.texts("SELECT object AS t FROM here", [])?)
+                    .await?;
+                Response::ok("")
+            }
+            _ => Response::error("", 404),
+        }
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let today = now() / DAY;
+        // A Space that is here takes something every day, so these were lost.
+        self.run("DELETE FROM here WHERE day + 1 < ?", [number(today)])?;
+        self.run(
+            "DELETE FROM spent WHERE day + ? < ?",
+            [number(KEPT), number(today)],
+        )?;
+        self.pull().await;
+        let blocked = "SELECT object AS t FROM here WHERE account IN (SELECT account FROM blocked)";
+        let ended = self.end(self.texts(blocked, [])?).await;
+        // It asks for the list only while somebody is here.
+        if self.count("SELECT count(*) AS n FROM here", [])? > 0 {
+            self.state.storage().set_alarm(POLL).await?;
+        }
+        ended?;
+        Response::empty()
+    }
+}
+
+impl Ledger {
+    async fn take(&self, take: Take) -> Result<Answer> {
+        let storage = self.state.storage();
+        // Without an alarm nobody has asked for the list lately.
+        if storage.get_alarm().await?.is_none() {
+            storage.set_alarm(POLL).await?;
+            self.pull().await;
+        }
+        let blocked = "SELECT count(*) AS n FROM blocked WHERE account = ?";
+        if self.count(blocked, [(*take.account).into()])? > 0 {
+            return Ok(Answer::Refused(Refusal::Blocked.code().into()));
+        }
+        let day = now() / DAY;
+        let limit = |name, or| {
+            let set = self.env.var(name).ok();
+            i64::from(
+                set.and_then(|set| set.to_string().parse().ok())
+                    .unwrap_or(or),
+            )
+        };
+        let limits = [
+            (ALL, limit("RELAY_MESSAGES", RELAY)),
+            (&*take.account, limit("ACCOUNT_MESSAGES", ACCOUNT)),
+        ];
+        // Both or none.
+        let messages = storage.transaction_sync(|| {
+            let mut messages = i64::from(take.messages);
+            for (who, limit) in limits {
+                let spent = "SELECT coalesce(sum(messages), 0) AS n FROM spent \
+                             WHERE day = ? AND account = ?";
+                let spent = self.count(spent, [number(day), who.into()])?;
+                messages = messages.min(limit - spent);
+            }
+            if messages <= 0 {
+                return Ok(0);
+            }
+            for (who, _) in limits {
+                self.run(
+                    "INSERT INTO spent VALUES (?, ?, ?) ON CONFLICT \
+                     DO UPDATE SET messages = messages + excluded.messages",
+                    [number(day), who.into(), messages.into()],
+                )?;
+            }
+            self.run(
+                "INSERT OR REPLACE INTO here VALUES (?, ?, ?)",
+                [(*take.object).into(), (*take.account).into(), number(day)],
+            )?;
+            Ok(messages as u32)
+        })?;
+        Ok(match messages {
+            0 => Answer::UsedUp {
+                until: (day + 1) * DAY,
+            },
+            messages => Answer::Taken { messages, day },
+        })
+    }
+
+    /// Asks the sign-in service who else is blocked. After an error it goes on with what it knows.
+    async fn pull(&self) {
+        if let Err(error) = self.try_pull().await {
+            worker::console_error!("no block list: {error}");
+        }
+    }
+
+    async fn try_pull(&self) -> Result<()> {
+        let Ok(url) = self.env.var("BLOCK_LIST") else {
+            return Ok(());
+        };
+        let newest = "SELECT coalesce(max(number), 0) AS n FROM blocked";
+        loop {
+            let after = self.count(newest, [])?;
+            let page = Fetch::Url(format!("{url}?after={after}").parse()?);
+            let signal = worker::web_sys::AbortSignal::timeout_with_u32(10_000);
+            let mut page = page.send_with_signal(&signal.into()).await?;
+            if page.status_code() != 200 {
+                return Err(format!("status {}", page.status_code()).into());
+            }
+            let page: Page = page.json().await?;
+            if page.blocked.is_empty() {
+                return Ok(());
+            }
+            let mut last = after;
+            for entry in &page.blocked {
+                let id = data_encoding::HEXLOWER.decode(entry.account.as_bytes());
+                if entry.number <= last || !id.is_ok_and(|id| id.len() == 16) {
+                    return Err("it makes no sense".into());
+                }
+                last = entry.number;
+            }
+            for entry in page.blocked {
+                let row = [entry.number.into(), entry.account.into()];
+                self.run("INSERT OR IGNORE INTO blocked VALUES (?, ?)", row)?;
+            }
+        }
+    }
+
+    /// Ends every connection of these objects. One that fails does not keep the others.
+    async fn end(&self, objects: Vec<String>) -> Result<()> {
+        let mut result = Ok(());
+        for object in objects {
+            let spaces = self.env.durable_object("SPACES")?;
+            match ask(spaces.id_from_string(&object)?.get_stub()?, "end", None).await {
+                Ok(_) => self.run("DELETE FROM here WHERE object = ?", [object.into()])?,
+                Err(error) => result = Err(error),
+            }
+        }
+        result
+    }
+
+    fn run<const N: usize>(&self, query: &str, values: [SqlStorageValue; N]) -> Result<()> {
+        self.sql.exec(query, Some(values.to_vec())).map(drop)
+    }
+
+    fn count<const N: usize>(&self, query: &str, values: [SqlStorageValue; N]) -> Result<i64> {
+        let row: Number = self.sql.exec(query, Some(values.to_vec()))?.one()?;
+        Ok(row.n)
+    }
+
+    fn texts<const N: usize>(
+        &self,
+        query: &str,
+        values: [SqlStorageValue; N],
+    ) -> Result<Vec<String>> {
+        let rows: Vec<Text> = self.sql.exec(query, Some(values.to_vec()))?.to_array()?;
+        Ok(rows.into_iter().map(|row| row.t).collect())
+    }
+}
+
+fn number(n: u64) -> SqlStorageValue {
+    (n as i64).into()
+}

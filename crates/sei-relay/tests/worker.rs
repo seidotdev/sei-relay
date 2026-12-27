@@ -539,3 +539,133 @@ async fn it_answers_probes() {
     socket.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"HTTP/1.1 400");
 }
+
+const OPERATOR: &str = "OPERATOR_KEY:0123456789abcdef0123456789abcdef";
+
+/// What the ledger says that was taken, as whoever runs the relay asks for it.
+async fn operator(url: &RelayUrl, what: &str, key: &str) -> String {
+    let addr = url.as_str()[7..].trim_end_matches('/');
+    let request = format!(
+        "POST /operator/{what} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\
+         Authorization: Bearer {key}\r\n\r\n"
+    );
+    http(addr, &request).await
+}
+
+async fn ping(socket: &mut Socket, times: usize) {
+    for _ in 0..times {
+        socket
+            .send(Message::binary(&b"\x0912345678"[..]))
+            .await
+            .ok();
+    }
+}
+
+/// An account has so many messages a day, and all together have. A sleep gives nothing back.
+#[tokio::test]
+async fn a_day_has_an_end() {
+    let more = ["ACCOUNT_MESSAGES:250", "RELAY_MESSAGES:400", OPERATOR];
+    let worker = Worker::alone(free_port(), &more);
+    let url = &worker.url;
+    let mut space = frames(url, key(1), &certificate(1, 1)).await;
+    let mut device = frames(url, key(2), &device_of(1, 2)).await;
+    ping(&mut device, 100).await;
+    for _ in 0..100 {
+        frame(&mut device).await.unwrap();
+    }
+    sleep(secs(15)).await;
+    ping(&mut device, 40).await;
+    for _ in 0..40 {
+        frame(&mut device).await.unwrap();
+    }
+    assert!(!ends(&mut space, secs(1)).await);
+    ping(&mut device, 40).await;
+    assert!(ends(&mut space, secs(3)).await && ends(&mut device, secs(3)).await);
+
+    let tomorrow = time::OffsetDateTime::now_utc().date().next_day().unwrap();
+    let closed = format!("(month-used-up: open again on {tomorrow})");
+    for (key, grant) in [(key(1), certificate(1, 1)), (key(2), device_of(1, 2))] {
+        let error = raw(url, key, Some(&grant)).await.err().unwrap();
+        assert!(error.contains(&closed), "{error}");
+    }
+    // The other Space of this account does not get any either.
+    let error = raw(url, key(3), Some(&certificate(1, 3))).await;
+    let error = error.err().unwrap();
+    assert!(error.contains(&closed), "{error}");
+    // Another account gets what is left for all, and the next one nothing.
+    let mut other = frames(url, key(4), &certificate(2, 4)).await;
+    let error = raw(url, key(5), Some(&certificate(3, 5))).await;
+    let error = error.err().unwrap();
+    assert!(error.contains(&closed), "{error}");
+    ping(&mut other, 60).await;
+    assert!(ends(&mut other, secs(3)).await);
+
+    let taken = operator(url, "accounts", &OPERATOR[13..]).await;
+    for (account, messages) in [("", 400), (&"01".repeat(16), 250), (&"02".repeat(16), 150)] {
+        let row = format!(r#""account":"{account}","messages":{messages}}}"#);
+        assert!(taken.contains(&row), "{row}: {taken}");
+    }
+    let wrong = operator(url, "accounts", "0123456789abcdef0123456789abcdeF").await;
+    assert!(wrong.starts_with("HTTP/1.1 404"), "{wrong}");
+}
+
+/// Nobody pays for a device while its Space is away, so it can send only a little.
+#[tokio::test]
+async fn a_device_alone_sends_little() {
+    let worker = Worker::alone(free_port(), &[OPERATOR]);
+    let url = &worker.url;
+    let mut space = frames(url, key(1), &certificate(1, 1)).await;
+    let mut device = frames(url, key(2), &device_of(1, 2)).await;
+    let mut quiet = frames(url, key(3), &device_of(1, 3)).await;
+    space.close(None).await.unwrap();
+    ping(&mut device, 90).await;
+    assert!(!ends(&mut device, secs(1)).await);
+    ping(&mut device, 20).await;
+    assert!(ends(&mut device, secs(3)).await);
+    assert!(!ends(&mut quiet, secs(1)).await);
+
+    // Whoever runs the relay sends everybody off before the address leads elsewhere.
+    let mut space = frames(url, key(1), &certificate(1, 1)).await;
+    let answer = operator(url, "end", &OPERATOR[13..]).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(ends(&mut space, secs(2)).await && ends(&mut quiet, secs(2)).await);
+    let error = raw(url, key(3), Some(&device_of(1, 3))).await;
+    assert!(error.err().unwrap().contains("(space-offline)"));
+}
+
+/// About a minute after the sign-in service says so.
+#[tokio::test]
+async fn a_blocked_account_loses_the_worker() {
+    let (list, answers) = sign_in_service().await;
+    let entry = |number, account: u8| {
+        let account = data_encoding::HEXLOWER.encode(&[account; 16]);
+        format!(r#"{{"blocked":[{{"number":{number},"account":"{account}"}}]}}"#)
+    };
+    answers.lock().unwrap().0 = Some(entry(7, 9));
+    let worker = Worker::alone(free_port(), &[&format!("BLOCK_LIST:{list}")]);
+    let url = &worker.url;
+    let blocked = async |space: u8, account: u8| {
+        let error = raw(url, key(space), Some(&certificate(account, space))).await;
+        assert!(error.err().unwrap().contains("(blocked)"));
+    };
+    // It asks before it lets the first one in.
+    blocked(9, 9).await;
+    let mut space = frames(url, key(1), &certificate(1, 1)).await;
+    let mut device = frames(url, key(2), &device_of(1, 2)).await;
+    let mut other = frames(url, key(3), &certificate(2, 3)).await;
+    answers.lock().unwrap().0 = Some(entry(41, 1));
+    assert!(ends(&mut space, secs(75)).await && ends(&mut device, secs(2)).await);
+    blocked(1, 1).await;
+    let error = raw(url, key(2), Some(&device_of(1, 2))).await;
+    assert!(error.err().unwrap().contains("(space-offline)"));
+    // An answer that makes no sense changes nothing.
+    answers.lock().unwrap().0 = Some(entry(41, 2));
+    assert!(!ends(&mut other, secs(70)).await);
+    let asked = answers.lock().unwrap().1.clone();
+    assert!(
+        asked.starts_with(&["after=0".into(), "after=7".into()]),
+        "{asked:?}"
+    );
+    assert_eq!(asked.last().unwrap(), "after=41");
+    blocked(9, 9).await;
+}
