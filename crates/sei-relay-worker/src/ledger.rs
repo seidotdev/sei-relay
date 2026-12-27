@@ -173,16 +173,9 @@ impl DurableObject for Ledger {
 impl Ledger {
     async fn take(&self, take: Take) -> Result<Answer> {
         let storage = self.state.storage();
-        // Without an alarm nobody has asked for the list lately.
-        let idle = storage.get_alarm().await?.is_none();
-        if idle {
-            storage.set_alarm(POLL).await?;
-        }
         if self.count("SELECT count(*) AS n FROM complete", [])? == 0 {
             // Nobody gets in before it is known who is blocked, also not while another one waits.
             self.try_pull().await?;
-        } else if idle {
-            self.pull().await;
         }
         let blocked = "SELECT count(*) AS n FROM blocked WHERE account = ?";
         if self.count(blocked, [(*take.account).into()])? > 0 {
@@ -225,6 +218,11 @@ impl Ledger {
             )?;
             Ok(messages as u32)
         })?;
+        // Without an alarm nobody has asked for the list lately. It is renewed at once, but the
+        // login does not wait for that: the sign-in service may be away.
+        if messages > 0 && storage.get_alarm().await?.is_none() {
+            storage.set_alarm(0).await?;
+        }
         Ok(match messages {
             0 => Answer::UsedUp {
                 until: (day + 1) * DAY,

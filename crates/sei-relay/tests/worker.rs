@@ -718,29 +718,35 @@ async fn a_blocked_account_loses_the_worker() {
     blocked(9, 9).await;
 }
 
-/// What the sign-in service does not answer: a query with this in it. And whether account 9 is
-/// blocked, with number 7.
-type Service = Arc<Mutex<(&'static str, bool)>>;
+/// What the sign-in service does not answer: a query with this in it. How many of the accounts 9
+/// and 8 are blocked, with the numbers 7 and 8. And how many milliseconds an answer takes.
+type Service = Arc<Mutex<(&'static str, u8, u64)>>;
 const ALL: &str = "";
 const SECOND_PART: &str = "after=7";
 const NOTHING: &str = "nothing";
+const SLOW: u64 = 300;
+/// Nobody waits for it that long.
+const STUCK: u64 = 20_000;
 
 /// Stands in for a sign-in service that is slow and sometimes away.
-async fn slow_service(state: (&'static str, bool)) -> (String, Service) {
+async fn slow_service(state: (&'static str, u8, u64)) -> (String, Service) {
     let service = Arc::new(Mutex::new(state));
     let now = service.clone();
     let answer = async move |uri: axum::http::Uri| {
-        sleep(Duration::from_millis(300)).await;
-        let (fails, blocked) = *now.lock().unwrap();
+        let takes = now.lock().unwrap().2;
+        sleep(Duration::from_millis(takes)).await;
+        let (fails, blocked, _) = *now.lock().unwrap();
         let query = uri.query().unwrap();
         if query.contains(fails) {
             return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
         }
-        let account = "09".repeat(16);
+        let entry = |number, account: &str| {
+            let account = account.repeat(16);
+            format!(r#"{{"blocked":[{{"number":{number},"account":"{account}"}}]}}"#)
+        };
         Ok(match query {
-            "after=0" if blocked => {
-                format!(r#"{{"blocked":[{{"number":7,"account":"{account}"}}]}}"#)
-            }
+            "after=0" if blocked > 0 => entry(7, "09"),
+            "after=7" if blocked > 1 => entry(8, "08"),
             _ => r#"{"blocked":[]}"#.into(),
         })
     };
@@ -759,7 +765,7 @@ async fn refused(url: &RelayUrl, n: u8) -> Option<String> {
 /// Until then nobody knows who is blocked. A client that hears no reason tries again soon.
 #[tokio::test]
 async fn nobody_gets_in_before_the_whole_list_was_read() {
-    let (list, service) = slow_service((ALL, true)).await;
+    let (list, service) = slow_service((ALL, 1, SLOW)).await;
     let worker = Worker::alone(free_port(), &[&list, OPERATOR]);
     let url = &worker.url;
     for fails in [ALL, SECOND_PART] {
@@ -782,7 +788,7 @@ async fn nobody_gets_in_before_the_whole_list_was_read() {
 /// Even when nobody is on it.
 #[tokio::test]
 async fn the_last_whole_list_counts_while_the_sign_in_service_is_away() {
-    let (list, service) = slow_service((NOTHING, false)).await;
+    let (list, service) = slow_service((NOTHING, 0, SLOW)).await;
     let port = free_port();
     let worker = Worker::alone(port, &[&list]);
     assert_eq!(refused(&worker.url, 1).await, None);
@@ -793,9 +799,31 @@ async fn the_last_whole_list_counts_while_the_sign_in_service_is_away() {
     let mut nine = frames(url, key(9), &certificate(9, 9)).await;
 
     // A part of what is new counts at once, and takes nothing away from what was known.
-    *service.lock().unwrap() = (SECOND_PART, true);
+    *service.lock().unwrap() = (SECOND_PART, 1, SLOW);
     assert!(ends(&mut nine, secs(75)).await);
     assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
     assert_eq!(refused(url, 2).await, None);
     assert!(!ends(&mut one, secs(1)).await);
+}
+
+/// The first login after a quiet time goes by the list that is there, and has it renewed.
+#[tokio::test]
+async fn a_login_does_not_wait_for_a_stuck_sign_in_service() {
+    let (list, service) = slow_service((NOTHING, 1, SLOW)).await;
+    let worker = Worker::alone(free_port(), &[&list]);
+    let url = &worker.url;
+    assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
+    // Nobody is here, so within a minute it stops to ask for the list.
+    sleep(secs(63)).await;
+    service.lock().unwrap().1 = 2;
+    let mut eight = frames(url, key(8), &certificate(8, 8)).await;
+    assert!(ends(&mut eight, secs(5)).await);
+
+    service.lock().unwrap().2 = STUCK;
+    let start = Instant::now();
+    assert_eq!(refused(url, 1).await, None);
+    assert!(start.elapsed() < secs(3), "{:?}", start.elapsed());
+    for blocked in [8, 9] {
+        assert!(refused(url, blocked).await.unwrap().contains("(blocked)"));
+    }
 }
