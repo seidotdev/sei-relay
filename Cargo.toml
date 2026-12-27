@@ -18,8 +18,10 @@ unsafe_code = "forbid"
 
 [profile.release]
 strip = true
-# As WebAssembly it needs sections that this would remove. Its own build makes it small.
+# As WebAssembly they need sections that this would remove. Their own build makes them small.
 [profile.release.package.sei-sign-in]
+strip = false
+[profile.release.package.sei-relay-worker]
 strip = false
 
 # The tests check tens of thousands of signatures.

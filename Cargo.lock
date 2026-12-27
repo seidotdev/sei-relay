@@ -3189,6 +3189,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sei-relay-worker"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "data-encoding",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "iroh-base",
+ "sei-relay-grant",
+ "sei-relay-rules",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "worker",
+]
+
+[[package]]
 name = "sei-sign-in"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,486 @@
+//! The relay as a Cloudflare Worker, run by `wrangler` on this computer and reached by the same
+//! clients as the program.
+
+#[allow(dead_code)]
+mod common;
+
+use common::*;
+use futures_util::{SinkExt, StreamExt};
+use iroh::RelayUrl;
+use sei_relay_grant::{PROVISIONAL_SECONDS, device_grant, provisional_grant, space_certificate};
+use std::{
+    os::unix::process::CommandExt,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+const HERE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sei-relay-worker");
+const WRANGLER: &str = "../sei-sign-in/node_modules/wrangler/bin/wrangler.js";
+
+/// Held while one starts, because each start builds the Worker in the same place.
+static SHARED: Mutex<Weak<Worker>> = Mutex::new(Weak::new());
+
+struct Worker {
+    url: RelayUrl,
+    child: Child,
+    state: tempfile::TempDir,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Its whole group: `wrangler` runs the Worker in a process of its own.
+        let group = format!("-{}", self.child.id());
+        let ended = Command::new("kill").args(["-TERM", "--", &group]).status();
+        ended.unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Worker {
+    /// The one that the tests share. Each uses keys of its own.
+    fn shared() -> Arc<Self> {
+        let mut shared = SHARED.lock().unwrap_or_else(|failed| failed.into_inner());
+        shared.upgrade().unwrap_or_else(|| {
+            let worker = Arc::new(Self::start(free_port(), &[]));
+            *shared = Arc::downgrade(&worker);
+            worker
+        })
+    }
+
+    /// One for a single test. `more` are variables that it changes.
+    fn alone(port: u16, more: &[&str]) -> Self {
+        let _starting = SHARED.lock().unwrap_or_else(|failed| failed.into_inner());
+        Self::start(port, more)
+    }
+
+    fn start(port: u16, more: &[&str]) -> Self {
+        let installed = std::path::Path::new(HERE).join(WRANGLER).exists();
+        assert!(
+            installed,
+            "run `npm ci --ignore-scripts` in crates/sei-sign-in"
+        );
+        let state = tempfile::tempdir().unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        let output = state.path().join("output");
+        let file = std::fs::File::create(&output).unwrap();
+        let child = Command::new("node")
+            .args([WRANGLER, "dev", "--local", "--ip", "127.0.0.1"])
+            .args(["--port", &port.to_string(), "--inspector-port", "0"])
+            .args(["--persist-to", state.path().to_str().unwrap()])
+            .args(["--var", &format!("RELAY_URL:{url}")])
+            .args(["--var", &format!("ACCOUNT_KEYS:{}", account_key())])
+            .args(more.iter().flat_map(|variable| ["--var", variable]))
+            .current_dir(HERE)
+            // Nothing here may use an account or report anything.
+            .env_remove("CLOUDFLARE_API_TOKEN")
+            .env("WRANGLER_SEND_METRICS", "false")
+            .env("CI", "1")
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .process_group(0)
+            .spawn()
+            .expect("node runs `wrangler`");
+        let mut worker = Self {
+            url: url.parse().unwrap(),
+            child,
+            state,
+        };
+        // The first start compiles the Worker.
+        for _ in 0..1200 {
+            if std::fs::read_to_string(&output)
+                .unwrap()
+                .contains("Ready on")
+            {
+                return worker;
+            }
+            if worker.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!("no start: {}", std::fs::read_to_string(&output).unwrap());
+    }
+
+    /// How many objects there are. Each has a file of its own, and all have one more.
+    fn objects(&self) -> usize {
+        let files = std::fs::read_dir(self.state.path().join("v3/do/sei-relay-Space"));
+        let names = files
+            .into_iter()
+            .flatten()
+            .map(|file| file.unwrap().file_name());
+        let own = names.filter(|name| name.to_str().unwrap().ends_with(".sqlite"));
+        own.filter(|name| name != "metadata.sqlite").count()
+    }
+}
+
+/// The frame that asks the relay to pass something on.
+fn packet(kind: &[u8], to: u8, data: &[u8]) -> Message {
+    Message::binary([kind, id(to).as_bytes(), &[0], data].concat())
+}
+
+/// The next frame, or `None` when nothing comes for a while.
+async fn frame(socket: &mut Socket) -> Option<Vec<u8>> {
+    let next = timeout(Duration::from_millis(700), socket.next()).await;
+    Some(next.ok()??.ok()?.into_data().to_vec())
+}
+
+/// Whether the relay ends this connection within `time`.
+async fn ends(socket: &mut Socket, time: Duration) -> bool {
+    let end = async { while !matches!(socket.next().await, None | Some(Ok(Message::Close(_)))) {} };
+    timeout(time, end).await.is_ok()
+}
+
+/// Real endpoints, with nothing but the relay between them.
+#[tokio::test]
+async fn a_device_reaches_its_space() {
+    let worker = Worker::shared();
+    let _space = space(1, over(&worker.url, Some(certificate(7, 1)))).await;
+    for grant in [device_of(1, 2), provisional_grant(&signing(1), now())] {
+        let device = endpoint(key(2), over(&worker.url, Some(grant))).await;
+        let connection = dial(&device, 1, &worker.url).await.unwrap();
+        assert!(echo(&connection).await);
+        device.close().await;
+    }
+}
+
+/// The same grants and the same words as at the other relay.
+#[tokio::test]
+async fn only_its_own_grant_lets_somebody_in() {
+    // Nobody has been here, so this one has no object yet.
+    let worker = Worker::alone(free_port(), &[]);
+    let url = &worker.url;
+    let refused = async |what: &str, grant: Option<String>, reason: &str| {
+        let error = raw(url, key(3), grant.as_deref()).await.expect_err(what);
+        assert!(error.contains(&format!("({reason})")), "{what}: {error}");
+    };
+    let stranger = space_certificate(&signing(9), 1, &[7; 16], id(3).as_bytes());
+    let ended = provisional_grant(&signing(1), now() - PROVISIONAL_SECONDS);
+    let forged = certificate(7, 3).replace(&certificate(7, 3)[8..12], "AAAA");
+    for (what, grant, reason) in [
+        ("any other program", None, "sign-in-needed"),
+        (
+            "a certificate that nobody issued",
+            Some(stranger),
+            "bad-grant",
+        ),
+        ("a certificate that was changed", Some(forged), "bad-grant"),
+        ("a link that has ended", Some(ended), "expired"),
+        ("nonsense", Some("nonsense".into()), "bad-grant"),
+    ] {
+        refused(what, grant, reason).await;
+    }
+    // An endpoint of iroh learns the reason too.
+    let endpoint = endpoint(key(3), over(url, None)).await;
+    assert_eq!(denied(&endpoint).await, "sign-in-needed");
+    assert_eq!(worker.objects(), 0, "none of them costs an object");
+
+    let _space = raw(url, key(1), Some(&certificate(7, 1))).await.unwrap();
+    let _device = raw(url, key(2), Some(&device_of(1, 2))).await.unwrap();
+    assert_eq!(worker.objects(), 1);
+    // Whoever has a key can say of any other one, and of itself, that it is a device.
+    let for_itself = device_grant(&signing(3), id(3).as_bytes());
+    for (what, grant, reason) in [
+        (
+            "the certificate of another Space",
+            certificate(7, 1),
+            "bad-grant",
+        ),
+        ("the grant of another device", device_of(1, 2), "bad-grant"),
+        ("a Space that is not here", for_itself, "space-offline"),
+    ] {
+        refused(what, Some(grant), reason).await;
+    }
+}
+
+/// Whoever copied the certificate of a Space cannot take its place.
+#[tokio::test]
+async fn nobody_takes_the_place_of_a_space() {
+    let url = &Worker::shared().url;
+    let mut space = raw(url, key(21), Some(&certificate(7, 21))).await.unwrap();
+    let mut device = raw(url, key(22), Some(&device_of(21, 22))).await.unwrap();
+
+    let mut thief = knock(url, &certificate(7, 21)).await.unwrap();
+    let challenge = frame(&mut thief).await.unwrap();
+    assert_eq!((challenge[0], challenge.len()), (0, 17));
+    // The answer: whose key it is, and a signature, which is of another key.
+    let mut signed = blake3::Hasher::new_derive_key("iroh-relay handshake v3 challenge signature");
+    signed
+        .update(&challenge[1..])
+        .update(url.as_str().as_bytes());
+    let signature = key(9).sign(signed.finalize().as_bytes()).to_bytes();
+    let answer = [&[1], &id(21).as_bytes()[..], &[64], &signature].concat();
+    thief.send(Message::binary(answer)).await.unwrap();
+    assert_eq!(
+        frame(&mut thief).await.unwrap(),
+        b"\x03\x11signature invalid"
+    );
+    assert!(ends(&mut thief, secs(2)).await);
+    // A login that is for another relay does not count here.
+    let elsewhere = url
+        .as_str()
+        .replace("127.0.0.1", "localhost")
+        .parse()
+        .unwrap();
+    let error = raw(&elsewhere, key(21), Some(&certificate(7, 21))).await;
+    assert!(error.unwrap_err().contains("(signature invalid)"));
+
+    send(&mut device, id(21), b"still you?").await;
+    let still = Some((id(22), b"still you?".to_vec()));
+    assert_eq!(receive(&mut space).await, still);
+}
+
+/// Neither another Space nor another device, however the frame is written.
+#[tokio::test]
+async fn a_device_reaches_its_own_space_and_nobody_else() {
+    let url = &Worker::shared().url;
+    let mut a = raw(url, key(31), Some(&certificate(1, 31))).await.unwrap();
+    let mut b = raw(url, key(32), Some(&certificate(2, 32))).await.unwrap();
+    let mut sibling = raw(url, key(34), Some(&device_of(31, 34))).await.unwrap();
+    let mut device = frames(url, key(33), &device_of(31, 33)).await;
+    send(&mut a, id(33), b"yours").await;
+    let yours = [&[6], &id(31).as_bytes()[..], &[0], b"yours"].concat();
+    assert_eq!(frame(&mut device).await, Some(yours));
+
+    device
+        .send(packet(&[4], 32, b"another Space"))
+        .await
+        .unwrap();
+    send(&mut a, id(32), b"another Space").await;
+    assert_eq!(receive(&mut b).await, None);
+    // The number of a frame's type may be written longer than it has to be. That is no way around.
+    for kind in [&[4][..], &[5], &[0x40, 4], &[0x80, 0, 0, 4]] {
+        let another = packet(kind, 34, b"another device");
+        device.send(another).await.unwrap();
+        assert_eq!(receive(&mut sibling).await, None, "{kind:?}");
+    }
+    device.send(packet(&[4], 31, b"mine")).await.unwrap();
+    assert_eq!(receive(&mut a).await, Some((id(33), b"mine".to_vec())));
+
+    // Nobody may write to the Space in the long form either, and that ends no connection.
+    device.send(packet(&[0x40, 4], 31, b"long")).await.unwrap();
+    assert_eq!(receive(&mut a).await, None);
+    device
+        .send(Message::binary(&b"\x0912345678"[..]))
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut device).await.unwrap(), b"\x0a12345678");
+}
+
+/// A leaked link is of use for five minutes, and one that never ends harms nobody.
+#[tokio::test]
+async fn a_provisional_grant_ends_with_its_connection() {
+    let url = &Worker::shared().url;
+    let mut space = raw(url, key(41), Some(&certificate(7, 41))).await.unwrap();
+    let mut paired = raw(url, key(42), Some(&device_of(41, 42))).await.unwrap();
+    let forever = provisional_grant(&signing(41), u64::MAX);
+    let mut honest = raw(url, key(43), Some(&forever)).await.unwrap();
+    // It has three seconds left.
+    let grant = provisional_grant(&signing(41), now() + 3 - PROVISIONAL_SECONDS);
+    let mut guest = raw(url, key(44), Some(&grant)).await.unwrap();
+    let start = Instant::now();
+    ended(&mut guest).await;
+    let after = start.elapsed();
+    assert!(after > secs(1) && after < secs(5), "{after:?}");
+    for device in [&mut paired, &mut honest] {
+        send(device, id(41), b"I stay").await;
+        assert!(receive(&mut space).await.is_some());
+    }
+    assert!(raw(url, key(44), Some(&grant)).await.is_err());
+}
+
+/// Two computers with the key of one Space do not push each other out in turns.
+#[tokio::test]
+async fn the_newest_connection_of_a_key_gets_what_is_for_it() {
+    let url = &Worker::shared().url;
+    let mut old = frames(url, key(51), &certificate(7, 51)).await;
+    let mut device = frames(url, key(52), &device_of(51, 52)).await;
+    let mut new = frames(url, key(51), &certificate(7, 51)).await;
+    assert_eq!(frame(&mut old).await.unwrap(), [13, 1], "it hears of that");
+    device
+        .send(packet(&[4], 51, b"to the new one"))
+        .await
+        .unwrap();
+    assert!(frame(&mut new).await.unwrap().ends_with(b"to the new one"));
+    assert_eq!(frame(&mut old).await, None);
+    new.close(None).await.unwrap();
+    assert_eq!(frame(&mut old).await.unwrap(), [13, 0]);
+    device
+        .send(packet(&[4], 51, b"to the old one"))
+        .await
+        .unwrap();
+    assert!(frame(&mut old).await.unwrap().ends_with(b"to the old one"));
+}
+
+/// Eight at a time, and ten seconds for each.
+#[tokio::test]
+async fn logins_that_never_finish_do_not_fill_a_space() {
+    let url = &Worker::shared().url;
+    let grant = certificate(7, 61);
+    let mut silent = vec![];
+    for _ in 0..8 {
+        silent.push(knock(url, &grant).await.unwrap());
+    }
+    let start = Instant::now();
+    let ninth = knock(url, &grant).await.err().unwrap().to_string();
+    assert!(ninth.contains("429"), "{ninth}");
+    for socket in &mut silent {
+        assert!(ends(socket, secs(15)).await);
+    }
+    let after = start.elapsed();
+    assert!(after > secs(8) && after < secs(13), "{after:?}");
+    raw(url, key(61), Some(&grant)).await.unwrap();
+}
+
+/// 64 KiB with everything in the frame, as every client of this protocol expects.
+#[tokio::test]
+async fn a_frame_has_a_greatest_size() {
+    let url = &Worker::shared().url;
+    let mut space = frames(url, key(71), &certificate(7, 71)).await;
+    let mut device = frames(url, key(72), &device_of(71, 72)).await;
+    let most = 65_536 - 34;
+    device.send(packet(&[4], 71, &vec![7; most])).await.unwrap();
+    assert_eq!(frame(&mut space).await.unwrap().len(), 65_536);
+    device
+        .send(packet(&[4], 71, &vec![7; most + 1]))
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut space).await, None);
+    assert!(ends(&mut device, secs(2)).await);
+    // The same for what is no frame of a client.
+    for nonsense in [&[][..], &[4, 1, 2], &[9, 1], &[6; 40], &[2]] {
+        let mut device = frames(url, key(72), &device_of(71, 72)).await;
+        device
+            .send(Message::binary(nonsense.to_vec()))
+            .await
+            .unwrap();
+        assert!(ends(&mut device, secs(2)).await, "{nonsense:?}");
+    }
+}
+
+/// It counts what is around each frame too. More is lost, and no connection ends.
+#[tokio::test]
+async fn a_space_has_an_allowance() {
+    // With 134 bytes a frame counts as 246: 100 of them a second.
+    let worker = Worker::alone(free_port(), &["SPACE_EGRESS:24600"]);
+    let mut space = frames(&worker.url, key(1), &certificate(7, 1)).await;
+    let mut device = frames(&worker.url, key(2), &device_of(1, 2)).await;
+    let mut got = 0;
+    let start = Instant::now();
+    while start.elapsed() < secs(5) {
+        for _ in 0..10 {
+            device.send(packet(&[4], 1, &[7; 100])).await.unwrap();
+        }
+        let more = async {
+            while space.next().await.unwrap().is_ok() {
+                got += 1
+            }
+        };
+        timeout(Duration::from_millis(20), more).await.ok();
+    }
+    // One second's worth may go out at once.
+    let expected = 100.0 * (start.elapsed().as_secs_f64() + 1.0);
+    let part = f64::from(got) / expected;
+    assert!((0.7..1.1).contains(&part), "{got} frames");
+    sleep(secs(1)).await;
+    device.send(packet(&[4], 1, b"still here")).await.unwrap();
+    while !frame(&mut space).await.unwrap().ends_with(b"still here") {}
+}
+
+/// Whoever does not read must not take the memory of the others.
+#[tokio::test]
+async fn a_slow_receiver_loses_packets() {
+    let worker = Worker::alone(free_port(), &["SPACE_EGRESS:0"]);
+    let mut slow = frames(&worker.url, key(1), &certificate(7, 1)).await;
+    let mut device = frames(&worker.url, key(2), &device_of(1, 2)).await;
+    for _ in 0..1600 {
+        device.send(packet(&[4], 1, &[7; 60_000])).await.unwrap();
+    }
+    // It answers this when it has handled the rest.
+    device
+        .send(Message::binary(&b"\x0912345678"[..]))
+        .await
+        .unwrap();
+    timeout(secs(20), device.next()).await.unwrap();
+    let mut got = 0;
+    while let Some(frame) = frame(&mut slow).await {
+        got += frame.len();
+    }
+    // The sockets of this computer hold some too.
+    println!("{got} bytes waited");
+    assert!((1 << 20..30 << 20).contains(&got), "{got} bytes waited");
+    device.send(packet(&[4], 1, b"now it reads")).await.unwrap();
+    assert!(frame(&mut slow).await.is_some());
+}
+
+/// An object that hears nothing for ten seconds loses its memory, but not its connections.
+#[tokio::test]
+async fn an_object_that_slept_still_knows_everybody() {
+    let url = &Worker::shared().url;
+    let mut first = frames(url, key(91), &certificate(7, 91)).await;
+    let mut space = frames(url, key(91), &certificate(7, 91)).await;
+    let mut device = frames(url, key(92), &device_of(91, 92)).await;
+    let mut sibling = frames(url, key(93), &device_of(91, 93)).await;
+    assert_eq!(frame(&mut first).await.unwrap(), [13, 1]);
+    sleep(secs(15)).await;
+    device.send(packet(&[4], 91, b"awake?")).await.unwrap();
+    let awake = [&[6], &id(92).as_bytes()[..], &[0], b"awake?"].concat();
+    assert_eq!(frame(&mut space).await, Some(awake));
+    device
+        .send(packet(&[4], 93, b"another device"))
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut sibling).await, None);
+    // It knows that the Space is here, and which of the two connections is the newer one.
+    raw(url, key(94), Some(&device_of(91, 94))).await.unwrap();
+    space.close(None).await.unwrap();
+    assert_eq!(frame(&mut first).await.unwrap(), [13, 0]);
+}
+
+/// A new version of the Worker costs a pause, not the session.
+#[tokio::test]
+async fn a_session_outlives_a_restart() {
+    let port = free_port();
+    let worker = Worker::alone(port, &[]);
+    let url = worker.url.clone();
+    let _space = space(1, over(&url, Some(certificate(7, 1)))).await;
+    let device = endpoint(key(2), over(&url, Some(device_of(1, 2)))).await;
+    let session = dial(&device, 1, &url).await.unwrap();
+    assert!(echo(&session).await);
+    drop(worker);
+    let _worker = Worker::alone(port, &[]);
+    let start = Instant::now();
+    while !echo(&session).await {
+        assert!(start.elapsed() < secs(25) && session.close_reason().is_none());
+    }
+}
+
+/// What an endpoint and a browser ask before they connect.
+#[tokio::test]
+async fn it_answers_probes() {
+    let url = &Worker::shared().url;
+    let addr = url.as_str()[7..].trim_end_matches('/');
+    let ping = http(addr, &get("/ping")).await.to_lowercase();
+    assert!(ping.starts_with("http/1.1 200"), "{ping}");
+    assert!(ping.contains("access-control-allow-origin: *"), "{ping}");
+    assert!(http(addr, &get("/healthz")).await.ends_with("ok"));
+    for (path, status) in [("/relay", "400"), ("/", "404"), ("/_headers", "404")] {
+        let answer = http(addr, &get(path)).await;
+        assert_eq!(&answer[9..12], status, "{path}: {answer}");
+    }
+    // With an older version of the protocol one relay can pass a login on to another.
+    let old = "GET /relay HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+               Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+               Sec-WebSocket-Protocol: iroh-relay-v2, iroh-relay-v1\r\n\r\n";
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket.write_all(old.as_bytes()).await.unwrap();
+    let mut answer = [0; 12];
+    socket.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 400");
+}

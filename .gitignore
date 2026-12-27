@@ -2,4 +2,5 @@ target
 __pycache__/
 node_modules/
 .wrangler/
+/crates/sei-relay-worker/build/
 /crates/sei-sign-in/build/

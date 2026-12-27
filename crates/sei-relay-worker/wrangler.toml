@@ -1,0 +1,41 @@
+# The relay as a Cloudflare Worker. README.md says how to set it up.
+name = "sei-relay"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+
+# Only under its own name: a login is bound to that.
+workers_dev = false
+preview_urls = false
+
+[build]
+command = "cargo install --quiet --locked worker-build@0.10.0 && worker-build --release"
+watch_dir = "src"
+
+# Off, because a log of requests would hold addresses and grants.
+[observability]
+enabled = false
+[observability.issues]
+enabled = false
+
+# `/ping` and `/healthz`. An endpoint asks for `/ping` every few minutes, and files are not counted as
+# requests.
+[assets]
+directory = "public"
+html_handling = "none"
+
+[[durable_objects.bindings]]
+name = "SPACES"
+class_name = "Space"
+
+# The Free plan has only objects of this kind.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Space"]
+
+[vars]
+# The address of this relay as devices write it. A device that uses any other address is refused.
+RELAY_URL = "https://relay.example"
+# Public keys of the sign-in service, NUMBER:KEY with a space between two. This one lets nobody in.
+ACCOUNT_KEYS = "1:0000000000000000000000000000000000000000000000000000000000000000"
+# Bytes a second that the relay sends for one Space. 0 means no limit.
+SPACE_EGRESS = "524288"

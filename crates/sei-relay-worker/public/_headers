@@ -1,0 +1,4 @@
+/ping
+  Access-Control-Allow-Origin: *
+/healthz
+  Content-Type: text/plain; charset=utf-8

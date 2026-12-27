@@ -28,7 +28,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{self, Message, client::IntoClientRequest},
 };
 
 pub const ALPN: &[u8] = b"test/1";
@@ -206,12 +206,10 @@ pub async fn raw(url: &RelayUrl, key: SecretKey, grant: Option<&str>) -> Result<
     connected.map_err(|error| format!("{error:#}"))
 }
 
-/// The same with nothing in between: what is sent and received here are the frames themselves.
-pub async fn frames(
-    url: &RelayUrl,
-    key: SecretKey,
-    grant: &str,
-) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// A connection that has not logged in.
+pub async fn knock(url: &RelayUrl, grant: &str) -> Result<Socket, tungstenite::Error> {
     let mut request = format!("{url}relay?token={grant}")
         .replace("http", "ws")
         .into_client_request()
@@ -220,7 +218,12 @@ pub async fn frames(
         "sec-websocket-protocol",
         ProtocolVersion::V3.to_str().parse().unwrap(),
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    Ok(tokio_tungstenite::connect_async(request).await?.0)
+}
+
+/// The same with nothing in between: what is sent and received here are the frames themselves.
+pub async fn frames(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
+    let mut socket = knock(url, grant).await.unwrap();
     let challenge = socket.next().await.unwrap().unwrap().into_data();
     let mut signed = blake3::Hasher::new_derive_key("iroh-relay handshake v3 challenge signature");
     signed
