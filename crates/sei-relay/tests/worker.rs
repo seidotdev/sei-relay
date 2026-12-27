@@ -59,13 +59,25 @@ impl Worker {
         Self::start(port, more)
     }
 
+    /// Runs it again with what it has stored.
+    fn again(mut self, port: u16, more: &[&str]) -> Self {
+        // First its turn, so that it is not away for as long as others take to start.
+        let _starting = SHARED.lock().unwrap_or_else(|failed| failed.into_inner());
+        let state = std::mem::replace(&mut self.state, tempfile::tempdir().unwrap());
+        drop(self);
+        Self::start_in(state, port, more)
+    }
+
     fn start(port: u16, more: &[&str]) -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), port, more)
+    }
+
+    fn start_in(state: tempfile::TempDir, port: u16, more: &[&str]) -> Self {
         let installed = std::path::Path::new(HERE).join(WRANGLER).exists();
         assert!(
             installed,
             "run `npm ci --ignore-scripts` in crates/sei-sign-in"
         );
-        let state = tempfile::tempdir().unwrap();
         let url = format!("http://127.0.0.1:{port}");
         let output = state.path().join("output");
         let file = std::fs::File::create(&output).unwrap();
@@ -508,8 +520,7 @@ async fn a_session_outlives_a_restart() {
     let device = endpoint(key(2), over(&url, Some(device_of(1, 2)))).await;
     let session = dial(&device, 1, &url).await.unwrap();
     assert!(echo(&session).await);
-    drop(worker);
-    let _worker = Worker::alone(port, &[]);
+    let _worker = worker.again(port, &[]);
     let start = Instant::now();
     while !echo(&session).await {
         assert!(start.elapsed() < secs(25) && session.close_reason().is_none());
@@ -705,4 +716,86 @@ async fn a_blocked_account_loses_the_worker() {
     );
     assert_eq!(asked.last().unwrap(), "after=41");
     blocked(9, 9).await;
+}
+
+/// What the sign-in service does not answer: a query with this in it. And whether account 9 is
+/// blocked, with number 7.
+type Service = Arc<Mutex<(&'static str, bool)>>;
+const ALL: &str = "";
+const SECOND_PART: &str = "after=7";
+const NOTHING: &str = "nothing";
+
+/// Stands in for a sign-in service that is slow and sometimes away.
+async fn slow_service(state: (&'static str, bool)) -> (String, Service) {
+    let service = Arc::new(Mutex::new(state));
+    let now = service.clone();
+    let answer = async move |uri: axum::http::Uri| {
+        sleep(Duration::from_millis(300)).await;
+        let (fails, blocked) = *now.lock().unwrap();
+        let query = uri.query().unwrap();
+        if query.contains(fails) {
+            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let account = "09".repeat(16);
+        Ok(match query {
+            "after=0" if blocked => {
+                format!(r#"{{"blocked":[{{"number":7,"account":"{account}"}}]}}"#)
+            }
+            _ => r#"{"blocked":[]}"#.into(),
+        })
+    };
+    let router = axum::Router::new().route("/blocked", axum::routing::get(answer));
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let list = format!("BLOCK_LIST:http://{}/blocked", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, router).await });
+    (list, service)
+}
+
+/// Why the Space with this number, of the account with the same one, does not get in.
+async fn refused(url: &RelayUrl, n: u8) -> Option<String> {
+    raw(url, key(n), Some(&certificate(n, n))).await.err()
+}
+
+/// Until then nobody knows who is blocked. A client that hears no reason tries again soon.
+#[tokio::test]
+async fn nobody_gets_in_before_the_whole_list_was_read() {
+    let (list, service) = slow_service((ALL, true)).await;
+    let worker = Worker::alone(free_port(), &[&list, OPERATOR]);
+    let url = &worker.url;
+    for fails in [ALL, SECOND_PART] {
+        service.lock().unwrap().0 = fails;
+        // The second one comes while the first one waits for the list.
+        let (one, nine) = tokio::join!(refused(url, 1), refused(url, 9));
+        for (n, why) in [(1, one), (9, nine)] {
+            let why = why.unwrap_or_else(|| panic!("{n} gets in without {fails:?}"));
+            assert!(!why.contains("(blocked)"), "{n} without {fails:?}: {why}");
+        }
+    }
+    let taken = operator(url, "accounts", &OPERATOR[13..]).await;
+    assert!(taken.ends_with("[]"), "{taken}");
+
+    service.lock().unwrap().0 = NOTHING;
+    assert_eq!(refused(url, 1).await, None);
+    assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
+}
+
+/// Even when nobody is on it.
+#[tokio::test]
+async fn the_last_whole_list_counts_while_the_sign_in_service_is_away() {
+    let (list, service) = slow_service((NOTHING, false)).await;
+    let port = free_port();
+    let worker = Worker::alone(port, &[&list]);
+    assert_eq!(refused(&worker.url, 1).await, None);
+    service.lock().unwrap().0 = ALL;
+    let worker = worker.again(port, &[&list]);
+    let url = &worker.url;
+    let mut one = frames(url, key(1), &certificate(1, 1)).await;
+    let mut nine = frames(url, key(9), &certificate(9, 9)).await;
+
+    // A part of what is new counts at once, and takes nothing away from what was known.
+    *service.lock().unwrap() = (SECOND_PART, true);
+    assert!(ends(&mut nine, secs(75)).await);
+    assert!(refused(url, 9).await.unwrap().contains("(blocked)"));
+    assert_eq!(refused(url, 2).await, None);
+    assert!(!ends(&mut one, secs(1)).await);
 }

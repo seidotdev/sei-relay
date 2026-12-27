@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS spent (day INTEGER, account TEXT, messages INTEGER NO
 CREATE TABLE IF NOT EXISTS here (object TEXT PRIMARY KEY, account TEXT NOT NULL, day INTEGER NOT NULL)
   WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocked (number INTEGER PRIMARY KEY, account TEXT NOT NULL);
+-- Has a row once the whole list of blocked accounts was read.
+CREATE TABLE IF NOT EXISTS complete (once INTEGER PRIMARY KEY);
 ";
 
 /// What a Space asks for.
@@ -172,8 +174,14 @@ impl Ledger {
     async fn take(&self, take: Take) -> Result<Answer> {
         let storage = self.state.storage();
         // Without an alarm nobody has asked for the list lately.
-        if storage.get_alarm().await?.is_none() {
+        let idle = storage.get_alarm().await?.is_none();
+        if idle {
             storage.set_alarm(POLL).await?;
+        }
+        if self.count("SELECT count(*) AS n FROM complete", [])? == 0 {
+            // Nobody gets in before it is known who is blocked, also not while another one waits.
+            self.try_pull().await?;
+        } else if idle {
             self.pull().await;
         }
         let blocked = "SELECT count(*) AS n FROM blocked WHERE account = ?";
@@ -247,7 +255,7 @@ impl Ledger {
             }
             let page: Page = page.json().await?;
             if page.blocked.is_empty() {
-                return Ok(());
+                return self.run("INSERT OR IGNORE INTO complete VALUES (1)", []);
             }
             let mut last = after;
             for entry in &page.blocked {
