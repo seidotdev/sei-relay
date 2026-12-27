@@ -221,8 +221,8 @@ pub async fn knock(url: &RelayUrl, grant: &str) -> Result<Socket, tungstenite::E
     Ok(tokio_tungstenite::connect_async(request).await?.0)
 }
 
-/// The same with nothing in between: what is sent and received here are the frames themselves.
-pub async fn frames(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
+/// One that has said who it is, and has no answer yet.
+pub async fn ask(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
     let mut socket = knock(url, grant).await.unwrap();
     let challenge = socket.next().await.unwrap().unwrap().into_data();
     let mut signed = blake3::Hasher::new_derive_key("iroh-relay handshake v3 challenge signature");
@@ -232,6 +232,12 @@ pub async fn frames(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
     let signature = key.sign(signed.finalize().as_bytes()).to_bytes();
     let answer = [&[1], &key.public().as_bytes()[..], &[64], &signature].concat();
     socket.send(Message::binary(answer)).await.unwrap();
+    socket
+}
+
+/// Like `raw` with nothing in between: what is sent and received here are the frames themselves.
+pub async fn frames(url: &RelayUrl, key: SecretKey, grant: &str) -> Socket {
+    let mut socket = ask(url, key, grant).await;
     let confirmed = socket.next().await.unwrap().unwrap().into_data();
     assert_eq!(confirmed[..], [2]);
     socket

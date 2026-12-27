@@ -898,10 +898,11 @@ async fn a_login_whose_time_is_over_takes_nothing() {
     let late = "../sei-relay/tests/common/late.js";
     let more = [late, &*list, OPERATOR, "ACCOUNT_MESSAGES:250"];
     let worker = Worker::alone(free_port(), &more);
-    let url = worker.url.clone();
-    // This client waits for as long as the relay lets it.
-    let login = async move { frames(&url, key(1), &certificate(1, 1)).await };
-    assert!(tokio::spawn(login).await.is_err());
+    // This client waits for as long as the relay lets it. It hears no reason.
+    let mut socket = ask(&worker.url, key(1), &certificate(1, 1)).await;
+    let answer = timeout(secs(15), socket.next()).await.unwrap();
+    let ended = matches!(answer, None | Some(Ok(Message::Close(_))));
+    assert!(ended, "{answer:?}");
     assert_eq!(service.lock().unwrap().asked, 2);
     sleep(secs(4)).await;
     let taken = operator(&worker.url, "accounts", &OPERATOR[13..]).await;
