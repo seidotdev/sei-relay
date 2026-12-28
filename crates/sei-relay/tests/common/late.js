@@ -4,15 +4,20 @@ import Entry, { Ledger as InnerLedger, Space as InnerSpace } from "../../../sei-
 
 export default Entry;
 
-// As if this many seconds had passed.
+// As if this many seconds had passed, and one more day each time after so many real ones.
 let ahead = 0;
+let daily = Infinity;
+const RealDate = Date;
+// There is no clock yet while this is loaded.
+let began;
+const days = () => (began ? Math.floor((RealDate.now() - began) / 1000 / daily) : 0);
 globalThis.Date = class extends Date {
   constructor(...of) {
     super(...(of.length > 0 ? of : [Date.now()]));
   }
 
   static now() {
-    return super.now() + ahead * 1000;
+    return super.now() + (ahead + days() * 24 * 60 * 60) * 1000;
   }
 };
 
@@ -21,6 +26,8 @@ const wait = () => new Promise((over) => setTimeout(over, 3500));
 export class Space extends InnerSpace {
   constructor(state, env) {
     ahead = Number(env.AHEAD ?? 0);
+    began ??= RealDate.now();
+    daily = Number(env.A_DAY_EVERY ?? Infinity);
     super(state, env);
     this.how = env;
   }
@@ -69,7 +76,7 @@ export class Ledger extends InnerLedger {
   async alarm() {
     const done = await super.alarm();
     if (this.how.QUICK && (await this.storage.getAlarm()) !== null) {
-      await this.storage.setAlarm(Date.now() + 1000);
+      await this.storage.setAlarm(RealDate.now() + 1000);
     }
     return done;
   }

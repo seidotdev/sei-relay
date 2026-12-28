@@ -793,6 +793,27 @@ async fn a_block_finds_each_account_of_a_space() {
     assert!(ends(&mut newest, secs(5)).await && ends(&mut space, secs(5)).await);
 }
 
+/// Only the newest connection of a Space takes something from the ledger.
+#[tokio::test]
+async fn a_block_still_finds_an_account_that_took_nothing_for_days() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    let more = [LATE, "QUICK:1", "A_DAY_EVERY:8", &list];
+    let worker = Worker::alone(free_port(), &more);
+    let url = &worker.url;
+    let mut old = frames(url, key(1), &certificate(1, 1)).await;
+    let mut newest = frames(url, key(1), &certificate(5, 1)).await;
+    // Past midnight twice. A login that midnight comes into would be over.
+    for _ in 0..36 {
+        newest.send(packet(&[4], 9, b"nobody")).await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+    }
+    is_told(&answers, 7, 1).await;
+    assert!(ends(&mut old, secs(5)).await);
+    still_reaches(url, &mut newest).await;
+    a_block_still_finds_it(&answers, &mut newest).await;
+}
+
 #[tokio::test]
 async fn a_ledger_of_the_first_version_still_knows_who_is_there() {
     let (list, answers) = sign_in_service().await;

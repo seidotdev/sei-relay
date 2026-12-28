@@ -274,6 +274,11 @@ impl Ledger {
                 "INSERT OR REPLACE INTO present VALUES (?, ?, ?)",
                 [(*take.object).into(), (*take.account).into(), number(day)],
             )?;
+            // Only the newest connection there takes something. Others with another account stay known.
+            self.run(
+                "UPDATE present SET day = ?1 WHERE object = ?2 AND day < ?1",
+                [number(day), (*take.object).into()],
+            )?;
             Ok(Ok(messages as u32))
         })?;
         // Without an alarm nobody has asked for the list lately. It is renewed at once, but the
