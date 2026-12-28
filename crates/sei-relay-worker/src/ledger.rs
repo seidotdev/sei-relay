@@ -9,6 +9,7 @@
 use crate::now;
 use sei_relay_rules::Refusal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use worker::{
     DurableObject, Env, Fetch, Method, Request, RequestInit, Response, Result, SqlStorage,
     SqlStorageValue, State, Stub, durable_object, js_sys, wasm_bindgen,
@@ -49,6 +50,8 @@ pub struct Take {
     pub account: String,
     /// The number of its object.
     pub object: String,
+    /// All accounts that it uses now.
+    pub here: BTreeSet<String>,
     pub messages: u32,
     /// When a login is over, in milliseconds since 1970.
     pub until: Option<u64>,
@@ -275,10 +278,13 @@ impl Ledger {
                 [(*take.object).into(), (*take.account).into(), number(day)],
             )?;
             // Only the newest connection there takes something. Others with another account stay known.
-            self.run(
-                "UPDATE present SET day = ?1 WHERE object = ?2 AND day < ?1",
-                [number(day), (*take.object).into()],
-            )?;
+            // One that has left does not. It is not deleted: this may come late, after a new login.
+            for account in &take.here {
+                self.run(
+                    "UPDATE present SET day = ?1 WHERE object = ?2 AND account = ?3 AND day < ?1",
+                    [number(day), (*take.object).into(), (**account).into()],
+                )?;
+            }
             Ok(Ok(messages as u32))
         })?;
         // Without an alarm nobody has asked for the list lately. It is renewed at once, but the

@@ -60,7 +60,10 @@ export class Ledger extends InnerLedger {
   }
 
   async fetch(request) {
-    const { LATE, DONE_FIRST, ANSWER } = this.how;
+    const { LATE, DONE_FIRST, ANSWER, WHO } = this.how;
+    if (WHO && request.url.endsWith("/accounts")) {
+      return Response.json(this.storage.sql.exec("SELECT account FROM present").toArray());
+    }
     if (!request.url.endsWith("/take") || `${++this.asked}` !== LATE) {
       return super.fetch(request);
     }

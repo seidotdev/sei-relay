@@ -814,6 +814,57 @@ async fn a_block_still_finds_an_account_that_took_nothing_for_days() {
     a_block_still_finds_it(&answers, &mut newest).await;
 }
 
+/// It left first, and the Space came back with another one while its devices waited.
+#[tokio::test]
+async fn an_account_that_left_is_forgotten_although_the_space_goes_on_with_another_one() {
+    let more = [LATE, "QUICK:1", "A_DAY_EVERY:8", "WHO:1", OPERATOR];
+    let worker = Worker::alone(free_port(), &more);
+    let url = &worker.url;
+    drop(frames(url, key(1), &certificate(1, 1)).await);
+    sleep(secs(1)).await;
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    let who = || operator(url, "accounts", &OPERATOR[13..]);
+    let both = who().await;
+    assert!(
+        both.contains(&"01".repeat(16)) && both.contains(&"05".repeat(16)),
+        "{both}"
+    );
+    for _ in 0..52 {
+        space.send(packet(&[4], 9, b"nobody")).await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+    }
+    let one = who().await;
+    assert!(
+        !one.contains(&"01".repeat(16)) && one.contains(&"05".repeat(16)),
+        "{one}"
+    );
+}
+
+#[tokio::test]
+async fn a_block_of_the_account_before_does_not_hit_devices_that_wait_for_the_next_one() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    let worker = Worker::alone(free_port(), &[LATE, "QUICK:1", &list]);
+    let url = &worker.url;
+    drop(frames(url, key(1), &certificate(1, 1)).await);
+    sleep(secs(1)).await;
+    let space = frames(url, key(1), &certificate(5, 1)).await;
+    let mut device = frames(url, key(2), &device_of(1, 2)).await;
+    drop(space);
+    sleep(secs(1)).await;
+    is_told(&answers, 7, 1).await;
+    assert!(!ends(&mut device, secs(3)).await);
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    still_reaches(url, &mut space).await;
+    // The one that it had last counts.
+    drop(space);
+    sleep(secs(1)).await;
+    is_told(&answers, 8, 5).await;
+    assert!(ends(&mut device, secs(5)).await);
+    let error = raw(url, key(2), Some(&device_of(1, 2))).await.err();
+    assert!(error.unwrap().contains("(blocked)"));
+}
+
 #[tokio::test]
 async fn a_ledger_of_the_first_version_still_knows_who_is_there() {
     let (list, answers) = sign_in_service().await;

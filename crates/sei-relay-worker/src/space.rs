@@ -17,7 +17,7 @@ use sei_relay_rules::{AROUND, AWAY_SECONDS, BLOCKED_SECONDS, Refusal, may_send};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
 };
 use worker::{
     DurableObject, Env, Request, Response, Result, State, WebSocket, WebSocketIncomingMessage,
@@ -102,9 +102,12 @@ struct Member {
 }
 
 /// Until when the Space is away, in milliseconds since 1970.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 struct Away {
     until: u64,
+    /// The account that it had last.
+    #[serde(default)]
+    account: Option<[u8; 16]>,
     /// Nobody gets in before that. Otherwise devices may wait for the Space.
     used_up: bool,
     /// Because the relay has nothing left for anybody. One that was stored without this counts as if
@@ -122,16 +125,15 @@ impl Away {
             until,
             used_up: true,
             all,
-            blocked: false,
+            ..Self::default()
         }
     }
 
     fn blocked() -> Self {
         Self {
             until: now() + BLOCKED_SECONDS * 1000,
-            used_up: false,
-            all: false,
             blocked: true,
+            ..Self::default()
         }
     }
 }
@@ -395,6 +397,7 @@ impl Space {
         let take = Take {
             account,
             object,
+            here: self.accounts(),
             messages,
             until,
         };
@@ -478,9 +481,14 @@ impl Space {
                 _ => {}
             }
         }
-        if self.online.get() > 0 {
+        let account = raw(account);
+        let had_another =
+            |last: Away| now() < last.until && last.account.is_some_and(|its| Some(its) != account);
+        // Its devices wait for it with the account that it had last.
+        if self.online.get() > 0 || !away.all && self.away.get().is_some_and(had_another) {
             return;
         }
+        let away = Away { account, ..away };
         for socket in self.state.get_websockets() {
             if matches!(Link::of(&socket), Some(Link::Member(_))) {
                 self.end(&socket);
@@ -537,7 +545,7 @@ impl Space {
             }
             for account in gone {
                 // A Space that is away is still found, for its devices.
-                if self.online.get() > 0 && !self.uses(&account) {
+                if self.online.get() > 0 && !self.accounts().contains(&account) {
                     self.tell_the_ledger(Some(account)).await;
                 }
             }
@@ -571,13 +579,15 @@ impl Space {
         }
     }
 
-    fn uses(&self, account: &str) -> bool {
+    /// The accounts that the Space uses now.
+    fn accounts(&self) -> BTreeSet<String> {
         let sockets = self.state.get_websockets();
-        sockets.iter().any(|socket| match Link::of(socket) {
-            Some(Link::Member(member)) => member.account.as_deref() == Some(account),
-            Some(Link::Asking { account: its, .. }) => its == account,
-            _ => false,
-        })
+        let account = |socket| match Link::of(socket)? {
+            Link::Member(member) => member.account,
+            Link::Asking { account, .. } => Some(account),
+            Link::Stranger { .. } => None,
+        };
+        sockets.iter().filter_map(account).collect()
     }
 
     /// This account is not here any more, or nobody is. The ledger forgets it after a day if it does
@@ -770,16 +780,15 @@ impl Space {
                 }
             }
             if let Some(account) = member.account {
-                self.gone.borrow_mut().push(account);
                 self.online.set(self.online.get() - 1);
                 if self.online.get() == 0 {
                     self.away.set(Some(Away {
                         until: now() + self.patience,
-                        used_up: false,
-                        all: false,
-                        blocked: false,
+                        account: raw(&account),
+                        ..Away::default()
                     }));
                 }
+                self.gone.borrow_mut().push(account);
             }
         }
         self.changed.set(true);
@@ -787,6 +796,11 @@ impl Space {
         socket.serialize_attachment(()).ok();
         socket.close(Some(1000), Some("")).ok();
     }
+}
+
+fn raw(account: &str) -> Option<[u8; 16]> {
+    let account = data_encoding::HEXLOWER.decode(account.as_bytes());
+    account.ok()?.try_into().ok()
 }
 
 fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
