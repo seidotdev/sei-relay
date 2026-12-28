@@ -154,7 +154,7 @@ impl DurableObject for Ledger {
                 Response::from_json(&self.sql.exec(all, None)?.to_array::<Spent>()?)
             }
             "/end" => {
-                self.end(self.texts("SELECT object AS t FROM here", [])?)
+                self.end(self.texts("SELECT object AS t FROM here", [])?, "end")
                     .await?;
                 Response::ok("")
             }
@@ -172,7 +172,7 @@ impl DurableObject for Ledger {
         )?;
         self.pull().await;
         let blocked = "SELECT object AS t FROM here WHERE account IN (SELECT account FROM blocked)";
-        let ended = self.end(self.texts(blocked, [])?).await;
+        let ended = self.end(self.texts(blocked, [])?, "block").await;
         // It asks for the list only while somebody is here.
         if self.count("SELECT count(*) AS n FROM here", [])? > 0 {
             self.state.storage().set_alarm(POLL).await?;
@@ -290,12 +290,13 @@ impl Ledger {
         }
     }
 
-    /// Ends every connection of these objects. One that fails does not keep the others.
-    async fn end(&self, objects: Vec<String>) -> Result<()> {
+    /// Asks these objects for `path`, which ends all their connections. One that fails does not keep
+    /// the others.
+    async fn end(&self, objects: Vec<String>, path: &str) -> Result<()> {
         let mut result = Ok(());
         for object in objects {
             let spaces = self.env.durable_object("SPACES")?;
-            match ask(spaces.id_from_string(&object)?.get_stub()?, "end", None).await {
+            match ask(spaces.id_from_string(&object)?.get_stub()?, path, None).await {
                 Ok(_) => self.run("DELETE FROM here WHERE object = ?", [object.into()])?,
                 Err(error) => result = Err(error),
             }

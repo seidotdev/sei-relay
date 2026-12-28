@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the relay, or makes it again after the computer is gone:
+# Makes an official relay, or makes it again after the computer is gone:
 #
 #   ./deploy.sh SETTINGS PROGRAM
 #
@@ -12,6 +12,11 @@ settings=$(realpath "$1") program=$(realpath "$2")
 set -a
 . "$settings"
 set +a
+# An account can use every official relay, so each of them has to hold a share.
+if [[ ! ${ACCOUNT_MESSAGES:-} =~ ^[1-9][0-9]*$ ]]; then
+  echo "an official relay needs ACCOUNT_MESSAGES, which must be more than 0" >&2
+  exit 1
+fi
 
 address=$(./oracle.sh)
 echo "address: $address"
@@ -31,6 +36,6 @@ scp -q "${to[@]}" "$program" "ubuntu@$address:/tmp/sei-relay"
 scp -q "${to[@]}" setup.sh "ubuntu@$address:/tmp/setup.sh"
 ssh "${to[@]}" "ubuntu@$address" sudo env "HOST=$HOST" "MAIL=$MAIL" PROGRAM=/tmp/sei-relay \
   "ACCOUNT_KEY=$ACCOUNT_KEY" "BLOCK_LIST=$BLOCK_LIST" \
-  "ACCOUNT_MESSAGES=${ACCOUNT_MESSAGES:-}" bash /tmp/setup.sh
+  "ACCOUNT_MESSAGES=$ACCOUNT_MESSAGES" bash /tmp/setup.sh
 [ "$(curl -s --max-time 5 "https://$HOST/healthz")" = ok ]
 echo "https://$HOST runs"

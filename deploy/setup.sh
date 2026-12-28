@@ -7,13 +7,13 @@
 #   PROGRAM      the file of the relay
 #   ACCOUNT_KEY  NUMBER:KEY of the sign-in service
 #   BLOCK_LIST   where that lists blocked accounts
-#   ACCOUNT_MESSAGES  what one account may send here in a day, or nothing for no limit
+#   ACCOUNT_MESSAGES  what one account may send here in a day, or `none` for a relay of your own
 set -euo pipefail
-: "${HOST:?}" "${MAIL:?}" "${PROGRAM:?}" "${ACCOUNT_KEY:?}" "${BLOCK_LIST:?}"
-# An account can use every official relay, so each of them has to hold a share.
-ACCOUNT_MESSAGES=${ACCOUNT_MESSAGES:-0}
-if [[ $HOST == *.sei.dev && ! $ACCOUNT_MESSAGES =~ ^[1-9][0-9]*$ ]]; then
-  echo "$HOST needs ACCOUNT_MESSAGES, which must be more than 0" >&2
+: "${HOST:?}" "${MAIL:?}" "${PROGRAM:?}" "${ACCOUNT_KEY:?}" "${BLOCK_LIST:?}" "${ACCOUNT_MESSAGES:?}"
+if [ "$ACCOUNT_MESSAGES" = none ]; then
+  ACCOUNT_MESSAGES=0
+elif [[ ! $ACCOUNT_MESSAGES =~ ^[1-9][0-9]*$ ]]; then
+  echo "ACCOUNT_MESSAGES must be more than 0, or \`none\` for a relay of your own" >&2
   exit 1
 fi
 export DEBIAN_FRONTEND=noninteractive

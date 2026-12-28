@@ -45,6 +45,8 @@ const LOW: u32 = 100;
 const ALONE: u32 = 100;
 /// Milliseconds between two questions to a ledger that does not answer.
 const PAUSE: u64 = 5000;
+/// Milliseconds for which the devices of a blocked Space hear that. Later it is only away.
+const BLOCKED: u64 = 30 * DAY;
 /// Under this name is stored how long the Space is away.
 const AWAY: &str = "away";
 /// Bytes a second for a Space when the variable makes no sense.
@@ -110,6 +112,29 @@ struct Away {
     /// only the account had nothing.
     #[serde(default)]
     all: bool,
+    /// Its account is blocked. It can come back with another one.
+    #[serde(default)]
+    blocked: bool,
+}
+
+impl Away {
+    fn used_up(until: u64, all: bool) -> Self {
+        Self {
+            until,
+            used_up: true,
+            all,
+            blocked: false,
+        }
+    }
+
+    fn blocked() -> Self {
+        Self {
+            until: now() + BLOCKED,
+            used_up: false,
+            all: false,
+            blocked: true,
+        }
+    }
 }
 
 impl Link {
@@ -218,8 +243,13 @@ impl DurableObject for Space {
 
     /// A new connection, whose grant is good. Or the ledger says that all have to go.
     async fn fetch(&self, request: Request) -> Result<Response> {
-        if request.path() == "/end" {
-            self.end_all(None);
+        let away = match request.path().as_str() {
+            "/end" => Some(None),
+            "/block" => Some(Some(Away::blocked())),
+            _ => None,
+        };
+        if let Some(away) = away {
+            self.end_all(away);
             self.settle().await?;
             return Response::ok("");
         }
@@ -309,7 +339,7 @@ impl Space {
 
     /// Whether devices may be here: with their Space, or for a while after it left.
     fn reachable(&self) -> bool {
-        let waits = |away: Away| !away.used_up && now() < away.until;
+        let waits = |away: Away| !away.used_up && !away.blocked && now() < away.until;
         self.online.get() > 0 || self.away.get().is_some_and(waits)
     }
 
@@ -317,6 +347,9 @@ impl Space {
     fn refusal(&self, claim: &Claim) -> Option<String> {
         match self.away.get() {
             Some(away) if away.used_up && now() < away.until => Some(used_up(away.until, away.all)),
+            Some(away) if away.blocked && now() < away.until && claim.account.is_none() => {
+                Some(Refusal::Blocked.code().into())
+            }
             _ if claim.account.is_some() || self.reachable() => None,
             _ => Some(Refusal::SpaceOffline.code().into()),
         }
@@ -393,8 +426,10 @@ impl Space {
             Ok(Answer::Taken { messages, day }) => {
                 holder(&mut self.seats.borrow_mut(), Some((messages, day)));
             }
-            Ok(Answer::UsedUp { until, all }) => self.end_all(Some((until, all))),
-            Ok(Answer::Refused(_)) => self.end_all(None),
+            Ok(Answer::UsedUp { until, all }) => {
+                self.end_all(Some(Away::used_up(until, all)));
+            }
+            Ok(Answer::Refused(_)) => self.end_all(Some(Away::blocked())),
             // The next message does.
             Ok(Answer::AskAgain) => {}
             Err(error) => {
@@ -404,17 +439,12 @@ impl Space {
         }
     }
 
-    /// Ends every connection. With `until` nobody gets in before that time, for want of messages: of
-    /// `all` accounts, or of this one.
-    fn end_all(&self, until: Option<(u64, bool)>) {
+    /// Ends every connection. `away` is what those hear who come next.
+    fn end_all(&self, away: Option<Away>) {
         for socket in self.state.get_websockets() {
             self.end(&socket);
         }
-        self.away.set(until.map(|(until, all)| Away {
-            until,
-            used_up: true,
-            all,
-        }));
+        self.away.set(away);
         self.changed.set(true);
     }
 
@@ -538,7 +568,13 @@ impl Space {
             }
             (left, day) = match answer {
                 Ok(Answer::Taken { messages, day }) => (messages, day),
-                Ok(Answer::Refused(why)) => return refuse(&why),
+                Ok(Answer::Refused(why)) => {
+                    refuse(&why)?;
+                    if self.online.get() == 0 {
+                        self.end_all(Some(Away::blocked()));
+                    }
+                    return Ok(());
+                }
                 Ok(Answer::AskAgain) => {
                     self.end(socket);
                     return Ok(());
@@ -547,7 +583,7 @@ impl Space {
                     // First the reason: a client without one tries again soon.
                     refuse(&used_up(until, all))?;
                     if self.online.get() == 0 {
-                        self.end_all(Some((until, all)));
+                        self.end_all(Some(Away::used_up(until, all)));
                     }
                     return Ok(());
                 }
@@ -650,6 +686,7 @@ impl Space {
                         until: now() + self.patience,
                         used_up: false,
                         all: false,
+                        blocked: false,
                     }));
                 }
             }

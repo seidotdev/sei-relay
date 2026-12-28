@@ -193,8 +193,9 @@ cd crates/sei-relay-worker
 - `SPACE_EGRESS` is what one Space may send, in bytes a second. It counts like `--account-egress`, but
   what is beyond it is lost and does not wait. After the object slept, it starts with a full second.
 - A receiver that does not read loses packets when 2 MiB wait for it, or 16 MiB for its whole Space.
-- Two times are stored for a Space, and nothing else: until when it is away, and that of the next
-  alarm. The alarm ends whatever has lasted too long.
+- Two times are stored for a Space, and nothing else: until when it is away and why, and that of the
+  next alarm. The alarm ends whatever has lasted too long. For 30 days the devices of a blocked Space
+  hear that it is blocked.
 - One more object, the ledger, stores what each account took on a day, for a week, and who is blocked.
   While a Space is here, it also has the number of its object and the account.
 - `RELAY_MESSAGES` and `ACCOUNT_MESSAGES` are what all accounts and one account may take on a day (UTC).

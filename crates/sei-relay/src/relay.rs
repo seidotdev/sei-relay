@@ -131,6 +131,8 @@ impl Drop for Seat {
 struct State {
     spaces: HashMap<EndpointId, Arc<Space>>,
     blocked: HashSet<Account>,
+    /// Those that came with one of these accounts. Their devices shall hear that they are not just away.
+    blocked_spaces: HashMap<EndpointId, Account>,
     /// The line for the month is reached. The day on which the relay opens again.
     reopens: Option<String>,
 }
@@ -205,12 +207,14 @@ impl Relay {
         }
         // What is so for this account goes first: a client may try another relay when this one is
         // closed for all.
-        let open = || match state.reopens {
-            Some(_) => Err(RelayUsedUp),
-            None => Ok(()),
-        };
+        let closed = state.reopens.is_some();
+        let open = || if closed { Err(RelayUsedUp) } else { Ok(()) };
         let owner = match verified {
             Some(Verified::Space { account }) if state.blocked.contains(&account) => {
+                // It can be here with another account, and this is an old copy of it.
+                if !state.spaces.contains_key(&id) {
+                    state.blocked_spaces.insert(id, account);
+                }
                 return Err(Blocked);
             }
             Some(Verified::Space { account }) if self.shares.of(account).is_used_up() => {
@@ -220,6 +224,10 @@ impl Relay {
             None if !self.account_keys.is_empty() => return Err(SignInNeeded),
             None => Owner::Space(id),
             Some(Verified::Device { .. } | Verified::Provisional { .. }) => {
+                let account = state.blocked_spaces.get(&id);
+                if account.is_some_and(|account| state.blocked.contains(account)) {
+                    return Err(Blocked);
+                }
                 let space = state.spaces.get(&id);
                 if space.is_some_and(|space| space.is_used_up()) {
                     return Err(ShareUsedUp);
@@ -268,6 +276,7 @@ impl Relay {
                 left: Instant::now(),
             }),
         });
+        state.blocked_spaces.remove(&id);
         state.spaces.insert(id, space.clone());
         Ok(Seat::new(space, true, None))
     }
@@ -275,9 +284,15 @@ impl Relay {
     /// Ends every connection of these accounts and lets them in no more.
     pub fn block(&self, accounts: HashSet<Account>) {
         let mut state = lock(&self.state);
-        state.spaces.retain(|_, space| match space.owner {
+        let State {
+            spaces,
+            blocked_spaces,
+            ..
+        } = &mut *state;
+        spaces.retain(|id, space| match space.owner {
             Owner::Account(account) if accounts.contains(&account) => {
                 space.closed.cancel();
+                blocked_spaces.insert(*id, account);
                 false
             }
             _ => true,

@@ -128,7 +128,7 @@ after a colon.
 | `expired` | The provisional grant has ended. A new one that is refused like this comes from a computer with a wrong clock |
 | `bad-grant` | The grant is damaged, forged or for another endpoint |
 | `sign-in-needed` | This relay wants a Space certificate |
-| `blocked` | The account of this Space is blocked. Its devices get `space-offline` |
+| `blocked` | The account of this Space is blocked. Its devices hear that too |
 | `not-allowed` | This relay serves only certain Spaces, and this is not one |
 | `share-used-up: open again on 2027-01-01` | This account has used its share of this relay until that day (UTC). It says nothing about another relay |
 | `relay-used-up: open again on 2027-01-01` | The relay is closed for everybody until that day (UTC). When the share is used up too, the reason is `share-used-up` |

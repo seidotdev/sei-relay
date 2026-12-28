@@ -292,7 +292,13 @@ pub async fn a_blocked_account_loses_the_relay(
     round: Duration,
 ) {
     // It asks before it lets the first one in.
+    let hears = async |space, device| {
+        let error = raw(url, key(device), Some(&device_of(space, device))).await;
+        error.err().unwrap()
+    };
+    assert!(hears(9, 5).await.contains("(space-offline)"));
     is_blocked(url, 9, 9).await;
+    assert!(hears(9, 5).await.contains("(blocked)"));
     let mut space = frames(url, key(1), &certificate(1, 1)).await;
     let mut device = frames(url, key(2), &device_of(1, 2)).await;
     let mut other = frames(url, key(3), &certificate(2, 3)).await;
@@ -306,8 +312,17 @@ pub async fn a_blocked_account_loses_the_relay(
     assert!(ends(&mut space, within).await && ends(&mut device, secs(2)).await);
     assert!(start.elapsed() < within, "{:?}", start.elapsed());
     is_blocked(url, 1, 1).await;
-    let error = raw(url, key(2), Some(&device_of(1, 2))).await;
-    assert!(error.err().unwrap().contains("(space-offline)"));
+    assert!(
+        hears(1, 2).await.contains("(blocked)"),
+        "it is not just away"
+    );
+    assert!(hears(8, 2).await.contains("(space-offline)"));
+    // Its owner signs in with another account.
+    let again = raw(url, key(1), Some(&certificate(5, 1))).await.unwrap();
+    // What an old copy of it hears is not about this one.
+    is_blocked(url, 1, 1).await;
+    raw(url, key(2), Some(&device_of(1, 2))).await.unwrap();
+    drop(again);
 
     // An answer that makes no sense changes nothing.
     answers.lock().unwrap().0 = blocks(41, 2);
