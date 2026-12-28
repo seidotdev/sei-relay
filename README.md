@@ -202,7 +202,9 @@ cd crates/sei-relay-worker
   While a Space is here or its devices wait for it, it also has the number of its object and each account
   that it uses. An account that the Space used before, until it came back with another one while its
   devices waited, stays until the second midnight (UTC) after it was last used. So does one of a Space
-  of which the ledger did not hear that it left. Both are deleted only while somebody uses the relay.
+  of which the ledger did not hear that it left. The ledger looks once a minute for as long as it has
+  such an entry, so that needs no new connection. What an account took can stay longer than a week: until
+  somebody uses the relay again.
 - `RELAY_MESSAGES` and `ACCOUNT_MESSAGES` are what all accounts and one account may take on a day (UTC).
   Spaces take 250 at first and then 2000 each time, so the ledger shows more than was used. Whoever has
   nothing left is told `share-used-up` with the next day, or `relay-used-up` when all have. A login, an alarm and a question to the
