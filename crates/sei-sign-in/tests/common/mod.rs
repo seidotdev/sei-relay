@@ -31,6 +31,18 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+/// Below the ones that the system hands out: it could give one of those to a connection before the
+/// program that is to listen there starts.
+fn free_port() -> u16 {
+    use std::hash::{BuildHasher, RandomState};
+    loop {
+        let port = 10_000 + (RandomState::new().hash_one(0) % 20_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 fn wrangler(args: &[&str]) -> Command {
     let mut command = Command::new("node");
     command
@@ -94,11 +106,7 @@ impl Service {
         ];
         let migrated = wrangler(&migrate).output().await.unwrap();
         assert!(migrated.status.success(), "{migrated:?}");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|port| port.local_addr())
-            .unwrap()
-            .port()
-            .to_string();
+        let port = free_port().to_string();
         let mut child = wrangler(&[
             "dev",
             "--local",

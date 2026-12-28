@@ -71,12 +71,16 @@ pub fn device_of(space: u8, device: u8) -> String {
     device_grant(&signing(space), id(device).as_bytes())
 }
 
+/// Below the ones that the system hands out: it could give one of those to a connection before the
+/// program that is to listen there starts.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::hash::{BuildHasher, RandomState};
+    loop {
+        let port = 10_000 + (RandomState::new().hash_one(0) % 20_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 pub struct Program {

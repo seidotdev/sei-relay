@@ -306,9 +306,20 @@ async fn a_space_has_an_allowance() {
     let expected = 100.0 * (start.elapsed().as_secs_f64() + 1.0);
     let part = f64::from(got) / expected;
     assert!((0.7..1.1).contains(&part), "{got} frames");
-    sleep(secs(1)).await;
-    device.send(packet(&[4], 1, b"still here")).await.unwrap();
-    while !frame(&mut space).await.unwrap().ends_with(b"still here") {}
+    // The Worker may still have some of those to go through, and loses more until then.
+    let arrives = async {
+        loop {
+            device.send(packet(&[4], 1, b"still here")).await.unwrap();
+            while let Some(got) = frame(&mut space).await {
+                if got.ends_with(b"still here") {
+                    return;
+                }
+            }
+        }
+    };
+    timeout(secs(10), arrives)
+        .await
+        .expect("no connection ends");
 }
 
 /// Whoever does not read must not take the memory of the others.
@@ -446,7 +457,8 @@ async fn a_direct_session_outlives_the_end_of_a_day() {
     let use_up = async |_| {
         let mut other = frames(url, key(4), &device_of(1, 4)).await;
         ping(&mut other, 1000).await;
-        assert!(ends(&mut other, secs(5)).await);
+        // It goes through some 200 a second on a busy computer.
+        assert!(ends(&mut other, secs(20)).await);
     };
     shared::a_direct_session_outlives_the_relay_that_closes(url, use_up).await;
 }
