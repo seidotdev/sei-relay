@@ -29,12 +29,18 @@ const ALL: &str = "";
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS spent (day INTEGER, account TEXT, messages INTEGER NOT NULL,
   PRIMARY KEY (day, account)) WITHOUT ROWID;
--- Where the Spaces are. One can have a row for the account before this one.
-CREATE TABLE IF NOT EXISTS here (object TEXT, account TEXT, day INTEGER NOT NULL,
+-- Where the Spaces are, with each account that they use at the same time.
+CREATE TABLE IF NOT EXISTS present (object TEXT, account TEXT, day INTEGER NOT NULL,
   PRIMARY KEY (object, account)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocked (number INTEGER PRIMARY KEY, account TEXT NOT NULL);
 -- Has a row once the whole list of blocked accounts was read.
 CREATE TABLE IF NOT EXISTS complete (once INTEGER PRIMARY KEY);
+";
+
+/// The table before that one, where a Space had one account at most.
+const BEFORE: &str = "
+INSERT OR IGNORE INTO present SELECT object, account, day FROM here;
+DROP TABLE here;
 ";
 
 /// What a Space asks for.
@@ -46,6 +52,14 @@ pub struct Take {
     pub messages: u32,
     /// When a login is over, in milliseconds since 1970.
     pub until: Option<u64>,
+}
+
+/// Who is not at the object with this number any more.
+#[derive(Serialize, Deserialize)]
+pub struct Left {
+    pub object: String,
+    /// Nobody is, without one.
+    pub account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,18 +151,24 @@ impl DurableObject for Ledger {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(TABLES, None).expect("the tables can be made");
-        Self { state, env, sql }
+        let ledger = Self { state, env, sql };
+        ledger
+            .bring_up_to_date()
+            .expect("the old table can be read");
+        ledger
     }
 
     async fn fetch(&self, mut request: Request) -> Result<Response> {
         match request.path().as_str() {
             "/take" => Response::from_json(&self.take(request.json().await?).await?),
-            // The number of an object where nobody is any more.
             "/left" => {
-                self.run(
-                    "DELETE FROM here WHERE object = ?",
-                    [request.text().await?.into()],
-                )?;
+                let Left { object, account } = request.json().await?;
+                match account {
+                    Some(account) => self.forget(&object, &account)?,
+                    None => {
+                        self.run("DELETE FROM present WHERE object = ?", [object.into()])?;
+                    }
+                }
                 Response::ok("")
             }
             "/accounts" => {
@@ -156,7 +176,8 @@ impl DurableObject for Ledger {
                 Response::from_json(&self.sql.exec(all, None)?.to_array::<Spent>()?)
             }
             "/end" => {
-                self.end("SELECT object, account FROM here", "end").await?;
+                self.end("SELECT object, account FROM present", "end")
+                    .await?;
                 Response::ok("")
             }
             _ => Response::error("", 404),
@@ -166,17 +187,17 @@ impl DurableObject for Ledger {
     async fn alarm(&self) -> Result<Response> {
         let today = now() / DAY;
         // A Space that is here takes something every day, so these were lost.
-        self.run("DELETE FROM here WHERE day + 1 < ?", [number(today)])?;
+        self.run("DELETE FROM present WHERE day + 1 < ?", [number(today)])?;
         self.run(
             "DELETE FROM spent WHERE day + ? < ?",
             [number(KEPT), number(today)],
         )?;
         self.pull().await;
-        let blocked = "SELECT object, account FROM here \
+        let blocked = "SELECT object, account FROM present \
                        WHERE account IN (SELECT account FROM blocked)";
         let ended = self.end(blocked, "block").await;
         // It asks for the list only while somebody is here.
-        if self.count("SELECT count(*) AS n FROM here", [])? > 0 {
+        if self.count("SELECT count(*) AS n FROM present", [])? > 0 {
             self.state.storage().set_alarm(POLL).await?;
         }
         ended?;
@@ -185,6 +206,22 @@ impl DurableObject for Ledger {
 }
 
 impl Ledger {
+    fn bring_up_to_date(&self) -> Result<()> {
+        let old = "SELECT count(*) AS n FROM sqlite_master WHERE name = 'here'";
+        if self.count(old, [])? == 0 {
+            return Ok(());
+        }
+        let storage = self.state.storage();
+        storage.transaction_sync(|| self.sql.exec(BEFORE, None).map(drop))
+    }
+
+    fn forget(&self, object: &str, account: &str) -> Result<()> {
+        self.run(
+            "DELETE FROM present WHERE object = ? AND account = ?",
+            [object.into(), account.into()],
+        )
+    }
+
     async fn take(&self, take: Take) -> Result<Answer> {
         let storage = self.state.storage();
         let complete = "SELECT count(*) AS n FROM complete";
@@ -233,13 +270,8 @@ impl Ledger {
                     [number(day), who.into(), messages.into()],
                 )?;
             }
-            // Only a login says which account the Space has now. The word of any other request may come
-            // after it did that with another one.
-            if take.until.is_some() {
-                self.run("DELETE FROM here WHERE object = ?", [(*take.object).into()])?;
-            }
             self.run(
-                "INSERT OR REPLACE INTO here VALUES (?, ?, ?)",
+                "INSERT OR REPLACE INTO present VALUES (?, ?, ?)",
                 [(*take.object).into(), (*take.account).into(), number(day)],
             )?;
             Ok(Ok(messages as u32))
@@ -303,16 +335,15 @@ impl Ledger {
         let mut result = Ok(());
         let all: Vec<Here> = self.sql.exec(which, None)?.to_array()?;
         for Here { object, account } in all {
-            // The Space can have signed in with another account meanwhile, also while it is asked.
-            let is = [(*object).into(), (*account).into()];
-            let still = "SELECT count(*) AS n FROM here WHERE object = ? AND account = ?";
-            if self.count(still, is.clone())? == 0 {
+            // It can have left while another one was asked.
+            let still = "SELECT count(*) AS n FROM present WHERE object = ? AND account = ?";
+            if self.count(still, [(*object).into(), (*account).into()])? == 0 {
                 continue;
             }
             let spaces = self.env.durable_object("SPACES")?;
             let space = spaces.id_from_string(&object)?.get_stub()?;
             match ask(space, path, Some(&account)).await {
-                Ok(_) => self.run("DELETE FROM here WHERE object = ? AND account = ?", is)?,
+                Ok(_) => self.forget(&object, &account)?,
                 Err(error) => result = Err(error),
             }
         }

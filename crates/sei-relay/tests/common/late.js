@@ -4,10 +4,23 @@ import Entry, { Ledger as InnerLedger, Space as InnerSpace } from "../../../sei-
 
 export default Entry;
 
+// As if this many seconds had passed.
+let ahead = 0;
+globalThis.Date = class extends Date {
+  constructor(...of) {
+    super(...(of.length > 0 ? of : [Date.now()]));
+  }
+
+  static now() {
+    return super.now() + ahead * 1000;
+  }
+};
+
 const wait = () => new Promise((over) => setTimeout(over, 3500));
 
 export class Space extends InnerSpace {
   constructor(state, env) {
+    ahead = Number(env.AHEAD ?? 0);
     super(state, env);
     this.how = env;
   }
@@ -20,10 +33,20 @@ export class Space extends InnerSpace {
   }
 }
 
+// What it has stored becomes what the first version stored.
+const back = ({ sql }, env) => {
+  const tables = sql.exec("SELECT name FROM sqlite_master WHERE name = 'present'").toArray();
+  if (env.OLD && tables.length > 0) {
+    sql.exec(`CREATE TABLE here (object TEXT PRIMARY KEY, account TEXT NOT NULL, day INTEGER NOT NULL)
+      WITHOUT ROWID; INSERT INTO here SELECT * FROM present; DROP TABLE present`);
+  }
+};
+
 export class Ledger extends InnerLedger {
   asked = 0;
 
   constructor(state, env) {
+    back(state.storage, env);
     super(state, env);
     this.storage = state.storage;
     this.how = env;

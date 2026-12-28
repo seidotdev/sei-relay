@@ -9,7 +9,7 @@
 
 use crate::{
     CLAIM, Claim, Key,
-    ledger::{self, Answer, DAY, Take, used_up},
+    ledger::{self, Answer, DAY, Left, Take, used_up},
     now, open, relay_url,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -198,6 +198,8 @@ pub struct Space {
     not_before: Cell<u64>,
     /// Somebody came or left since the last look at what is due.
     changed: Cell<bool>,
+    /// Accounts that a connection of the Space had, of which the ledger has not heard.
+    gone: RefCell<Vec<String>>,
     egress: RefCell<Bucket>,
     alarm: Cell<Option<u64>>,
 }
@@ -231,6 +233,7 @@ impl DurableObject for Space {
             asking: Cell::new(false),
             not_before: Cell::new(0),
             changed: Cell::new(false),
+            gone: RefCell::default(),
             egress: RefCell::new(Bucket {
                 rate,
                 left: rate,
@@ -526,7 +529,19 @@ impl Space {
         if !self.changed.replace(false) {
             return Ok(());
         }
-        let (logins, next) = self.sweep();
+        let (logins, next) = loop {
+            let swept = self.sweep();
+            let gone = self.gone.take();
+            if gone.is_empty() {
+                break swept;
+            }
+            for account in gone {
+                // A Space that is away is still found, for its devices.
+                if self.online.get() > 0 && !self.uses(&account) {
+                    self.tell_the_ledger(Some(account)).await;
+                }
+            }
+        };
         if self.away.get().is_some_and(|away| away.until <= now()) {
             self.away.set(None);
         }
@@ -540,7 +555,7 @@ impl Space {
                     storage.delete(AWAY).await?;
                     // A login may have told the ledger just now that the Space is here.
                     if self.online.get() == 0 && logins == 0 {
-                        self.tell_the_ledger().await;
+                        self.tell_the_ledger(None).await;
                     }
                 }
             }
@@ -556,14 +571,27 @@ impl Space {
         }
     }
 
-    /// Nobody is here any more. The ledger forgets this object after a day if it does not hear it.
-    async fn tell_the_ledger(&self) {
+    fn uses(&self, account: &str) -> bool {
+        let sockets = self.state.get_websockets();
+        sockets.iter().any(|socket| match Link::of(socket) {
+            Some(Link::Member(member)) => member.account.as_deref() == Some(account),
+            Some(Link::Asking { account: its, .. }) => its == account,
+            _ => false,
+        })
+    }
+
+    /// This account is not here any more, or nobody is. The ledger forgets it after a day if it does
+    /// not hear that.
+    async fn tell_the_ledger(&self, account: Option<String>) {
         let object = self.state.id().to_string();
-        let told = match ledger::stub(&self.env) {
-            Ok(stub) => ledger::ask(stub, "left", Some(&object)).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = told {
+        let stub = ledger::stub(&self.env);
+        // A login meanwhile could reach the ledger first, which would forget it then.
+        let told = self.state.block_concurrency_while(async move {
+            let left = serde_json::to_string(&Left { object, account })?;
+            // As an error of this it would end the object.
+            Ok(ledger::ask(stub?, "left", Some(&left)).await.map(drop))
+        });
+        if let Err(error) = told.await.flatten() {
             worker::console_error!("the ledger does not hear: {error}");
         }
     }
@@ -603,9 +631,17 @@ impl Space {
             })?;
             // It may leave meanwhile, or take too long.
             let waits = || Link::of(socket).is_some_and(|link| !self.is_over(&link));
+            let old = |answer: &Result<Answer>| match answer {
+                Ok(Answer::AskAgain) => true,
+                Ok(Answer::Taken { day, .. }) => *day != now() / DAY,
+                _ => false,
+            };
             let mut answer = self.take(account.clone(), FIRST, Some(end)).await;
-            if matches!(answer, Ok(Answer::AskAgain)) && waits() {
-                answer = self.take(account.clone(), FIRST, Some(end)).await;
+            // At most once for the list, and once for midnight.
+            for _ in 0..2 {
+                if old(&answer) && waits() {
+                    answer = self.take(account.clone(), FIRST, Some(end)).await;
+                }
             }
             if !waits() {
                 self.end(socket);
@@ -716,7 +752,11 @@ impl Space {
 
     /// Ends a connection. What it was goes with its attachment, so a second call does nothing.
     fn end(&self, socket: &WebSocket) {
-        if let Some(Link::Member(member)) = Link::of(socket) {
+        let link = Link::of(socket);
+        if let Some(Link::Asking { account, .. }) = &link {
+            self.gone.borrow_mut().push(account.clone());
+        }
+        if let Some(Link::Member(member)) = link {
             let mut all = self.seats.borrow_mut();
             if let Some(seats) = all.get_mut(&member.peer) {
                 let last = seats.last().map(|seat| seat.member.number);
@@ -729,7 +769,8 @@ impl Space {
                     None => drop(all.remove(&member.peer)),
                 }
             }
-            if member.account.is_some() {
+            if let Some(account) = member.account {
+                self.gone.borrow_mut().push(account);
                 self.online.set(self.online.get() - 1);
                 if self.online.get() == 0 {
                     self.away.set(Some(Away {

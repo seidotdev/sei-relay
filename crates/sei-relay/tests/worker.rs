@@ -772,6 +772,53 @@ async fn what_the_account_before_takes_late_does_not_hide_the_next_one() {
     a_block_still_finds_it(&answers, &mut space).await;
 }
 
+/// Two computers can have one Space, signed in with an account each.
+#[tokio::test]
+async fn a_block_finds_each_account_of_a_space() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    let worker = Worker::alone(free_port(), &[LATE, "QUICK:1", &list]);
+    let url = &worker.url;
+    let first = frames(url, key(1), &certificate(1, 1)).await;
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    // The ledger forgets it, and hears of it again.
+    drop(first);
+    sleep(secs(1)).await;
+    let mut first = frames(url, key(1), &certificate(1, 1)).await;
+    let mut newest = frames(url, key(1), &certificate(5, 1)).await;
+    is_told(&answers, 7, 1).await;
+    assert!(ends(&mut first, secs(5)).await);
+    still_reaches(url, &mut newest).await;
+    is_told(&answers, 8, 5).await;
+    assert!(ends(&mut newest, secs(5)).await && ends(&mut space, secs(5)).await);
+}
+
+#[tokio::test]
+async fn a_ledger_of_the_first_version_still_knows_who_is_there() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    let worker = Worker::alone(free_port(), &[LATE, &list]);
+    let space = frames(&worker.url, key(1), &certificate(1, 1)).await;
+    drop(space);
+    let port = free_port();
+    let worker = worker.again(port, &[LATE, "OLD:1", "QUICK:1", &list]);
+    // Something has to wake it.
+    let _another = frames(&worker.url, key(3), &certificate(3, 3)).await;
+    is_told(&answers, 7, 1).await;
+    sleep(secs(1)).await;
+    let why = async |worker: &Worker| {
+        let device = raw(&worker.url, key(2), Some(&device_of(1, 2))).await;
+        device.err().unwrap()
+    };
+    assert!(why(&worker).await.contains("(blocked)"));
+    // Its devices hear that for an hour.
+    let worker = worker.again(free_port(), &[LATE, "AHEAD:3500", &list]);
+    assert!(why(&worker).await.contains("(blocked)"));
+    let worker = worker.again(free_port(), &[LATE, "AHEAD:3700", &list]);
+    let said = why(&worker).await;
+    assert!(said.contains("(space-offline)"), "{said}");
+}
+
 /// The ledger let it in just before it heard of the block, and that answer is the later one.
 #[tokio::test]
 async fn a_block_ends_a_login_that_waits_for_its_answer() {
@@ -834,4 +881,11 @@ async fn what_the_ledger_said_yesterday_does_not_count_today() {
     };
     check(r#"{"Taken":{"messages":2000,"day":1}}"#).await;
     check(r#"{"UsedUp":{"until":1,"all":false}}"#).await;
+
+    // The login itself was on its way at midnight.
+    let answer = r#"ANSWER:{"Taken":{"messages":250,"day":1}}"#;
+    let more = [LATE, "LATE:1", "DONE_FIRST:1", answer];
+    let worker = Worker::alone(free_port(), &more);
+    let mut space = frames(&worker.url, key(1), &certificate(1, 1)).await;
+    still_reaches(&worker.url, &mut space).await;
 }
