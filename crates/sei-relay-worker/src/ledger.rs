@@ -3,8 +3,9 @@
 //! A Space takes messages from here before it uses them, so the limits of a day hold for all
 //! Spaces together. Days are those of UTC, because the allowance of the platform is.
 //!
-//! It does not store which Space an account has, only the platform's own number of its object,
-//! and that no longer than the Space or its devices are here.
+//! It does not store which Space an account has, only the platform's own number of its object. It
+//! keeps that while the Space or its devices are here, and when it does not hear that an account has
+//! left, until the second midnight.
 
 use crate::now;
 use sei_relay_rules::Refusal;
@@ -50,7 +51,8 @@ pub struct Take {
     pub account: String,
     /// The number of its object.
     pub object: String,
-    /// All accounts that it uses now.
+    /// All accounts that it uses now. A Space of the version before does not say it.
+    #[serde(default)]
     pub here: BTreeSet<String>,
     pub messages: u32,
     /// When a login is over, in milliseconds since 1970.

@@ -1,8 +1,9 @@
 //! The connections of one Space.
 //!
 //! The object sleeps between two messages, and its memory does not outlive that. What has to is in
-//! the attachment of each connection, which the platform keeps as long as the connection. Only two
-//! times are stored: that of the next alarm, and how long the Space is away.
+//! the attachment of each connection, which the platform keeps as long as the connection. Only
+//! this is stored: the time of the next alarm, and while the Space is away, until when, why and which
+//! account it had last.
 //!
 //! Every message costs something, so the Space takes some from the ledger before anybody may send.
 //! One connection holds what is left, and it is lost with that connection.
@@ -101,7 +102,7 @@ struct Member {
     end: Option<u64>,
 }
 
-/// Until when the Space is away, in milliseconds since 1970.
+/// Until when the Space is away, in milliseconds since 1970, and why.
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 struct Away {
     until: u64,

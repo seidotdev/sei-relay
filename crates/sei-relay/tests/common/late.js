@@ -64,6 +64,10 @@ export class Ledger extends InnerLedger {
     if (WHO && request.url.endsWith("/accounts")) {
       return Response.json(this.storage.sql.exec("SELECT account FROM present").toArray());
     }
+    if (this.how.BEFORE && request.url.endsWith("/take")) {
+      const { here, ...take } = await request.json();
+      return super.fetch(new Request(request.url, { method: "POST", body: JSON.stringify(take) }));
+    }
     if (!request.url.endsWith("/take") || `${++this.asked}` !== LATE) {
       return super.fetch(request);
     }

@@ -855,7 +855,9 @@ async fn a_block_of_the_account_before_does_not_hit_devices_that_wait_for_the_ne
     is_told(&answers, 7, 1).await;
     assert!(!ends(&mut device, secs(3)).await);
     let mut space = frames(url, key(1), &certificate(5, 1)).await;
-    still_reaches(url, &mut space).await;
+    device.send(packet(&[4], 1, b"still here")).await.unwrap();
+    let got = frame(&mut space).await.expect("it goes on");
+    assert!(got.ends_with(b"still here"));
     // The one that it had last counts.
     drop(space);
     sleep(secs(1)).await;
@@ -863,6 +865,18 @@ async fn a_block_of_the_account_before_does_not_hit_devices_that_wait_for_the_ne
     assert!(ends(&mut device, secs(5)).await);
     let error = raw(url, key(2), Some(&device_of(1, 2))).await.err();
     assert!(error.unwrap().contains("(blocked)"));
+}
+
+/// While a new version is rolled out, the two objects may be of different ones.
+#[tokio::test]
+async fn a_space_of_the_version_before_still_gets_messages() {
+    let worker = Worker::alone(free_port(), &[LATE, "BEFORE:1", OPERATOR]);
+    let mut space = frames(&worker.url, key(1), &certificate(1, 1)).await;
+    uses_many(&mut space).await;
+    sleep(secs(1)).await;
+    let taken = operator(&worker.url, "accounts", &OPERATOR[13..]).await;
+    let row = format!(r#""account":"{}","messages":2250}}"#, "01".repeat(16));
+    assert!(taken.contains(&row), "{taken}");
 }
 
 #[tokio::test]

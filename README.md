@@ -193,11 +193,16 @@ cd crates/sei-relay-worker
 - `SPACE_EGRESS` is what one Space may send, in bytes a second. It counts like `--account-egress`, but
   what is beyond it is lost and does not wait. After the object slept, it starts with a full second.
 - A receiver that does not read loses packets when 2 MiB wait for it, or 16 MiB for its whole Space.
-- Two times are stored for a Space, and nothing else: until when it is away and why, and that of the
-  next alarm. The alarm ends whatever has lasted too long. For an hour the devices of a blocked Space
-  hear that it is blocked.
+- Two things are stored for a Space: the time of the next alarm, which ends whatever has lasted too
+  long, and while the Space is away, until when, why and which account it had last. So a block of another
+  account does not reach its devices. That is deleted after ten minutes. When the Space is blocked it
+  takes an hour, in which its devices hear that, and when nothing is left for the day, until midnight
+  (UTC). Once the Space is back, it is deleted at once.
 - One more object, the ledger, stores what each account took on a day, for a week, and who is blocked.
-  While a Space is here, it also has the number of its object and the account.
+  While a Space is here or its devices wait for it, it also has the number of its object and each account
+  that it uses. An account that the Space used before, until it came back with another one while its
+  devices waited, stays until the second midnight (UTC) after it was last used. So does one of a Space
+  of which the ledger did not hear that it left. Both are deleted only while somebody uses the relay.
 - `RELAY_MESSAGES` and `ACCOUNT_MESSAGES` are what all accounts and one account may take on a day (UTC).
   Spaces take 250 at first and then 2000 each time, so the ledger shows more than was used. Whoever has
   nothing left is told `share-used-up` with the next day, or `relay-used-up` when all have. A login, an alarm and a question to the
