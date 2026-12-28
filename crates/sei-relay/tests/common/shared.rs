@@ -219,10 +219,14 @@ pub async fn a_frame_has_a_greatest_size(url: &RelayUrl) {
     assert_eq!(frame(&mut space).await.unwrap().len(), 65_536);
     let more = packet(&[4], 71, &vec![7; most + 1]);
     device.send(more).await.unwrap();
-    // It may hear that the device is gone, but not what that one sent.
-    let next = frame(&mut space).await;
-    assert!(next.is_none_or(|next| next[0] == 8));
     assert!(ends(&mut device, secs(2)).await);
+    // Its Space stays. It may hear that the device is gone, but not what that one sent.
+    ping(&mut space, 1).await;
+    let mut next = frame(&mut space).await;
+    if next == Some([&[8], &id(72).as_bytes()[..]].concat()) {
+        next = frame(&mut space).await;
+    }
+    assert_eq!(next.unwrap(), b"\x0a12345678");
 }
 
 /// What an endpoint and a browser ask before they connect.
