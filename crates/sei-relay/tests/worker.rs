@@ -526,6 +526,8 @@ const ALL: &str = "";
 const SECOND_PART: &str = "after=7";
 const NOTHING: &str = "nothing";
 const SLOW: u64 = 300;
+/// The Worker with a ledger that is late, see there.
+const LATE: &str = "../sei-relay/tests/common/late.js";
 /// Nobody waits for it that long.
 const STUCK: u64 = 20_000;
 
@@ -695,8 +697,7 @@ async fn a_login_that_gave_up_leaves_nothing_behind() {
 async fn a_login_whose_time_is_over_takes_nothing() {
     // It has read the list after 8 seconds, and hears again of the login after 11.5.
     let (list, service) = slow_service(NOTHING, 1, 4000).await;
-    let late = "../sei-relay/tests/common/late.js";
-    let more = [late, &*list, OPERATOR, "ACCOUNT_MESSAGES:250"];
+    let more = [LATE, "LATE:2", &*list, OPERATOR, "ACCOUNT_MESSAGES:250"];
     let worker = Worker::alone(free_port(), &more);
     // This client waits for as long as the relay lets it. It hears no reason.
     let mut socket = ask(&worker.url, key(1), &certificate(1, 1)).await;
@@ -710,7 +711,13 @@ async fn a_login_whose_time_is_over_takes_nothing() {
     assert_eq!(refused(&worker.url, 1).await, None);
 }
 
-/// What the ledger says about the account that a Space had is not about the one that it has now.
+/// Asks for more than the first messages, so that the ledger is asked once more.
+async fn uses_many(space: &mut Socket) {
+    for _ in 0..200 {
+        space.send(packet(&[4], 9, b"nobody")).await.unwrap();
+    }
+}
+
 async fn still_reaches(url: &RelayUrl, space: &mut Socket) {
     let mut device = frames(url, key(2), &device_of(1, 2)).await;
     device.send(packet(&[4], 1, b"still here")).await.unwrap();
@@ -718,40 +725,113 @@ async fn still_reaches(url: &RelayUrl, space: &mut Socket) {
     assert!(got.ends_with(b"still here"));
 }
 
-#[tokio::test]
-async fn a_late_word_that_an_account_is_blocked_does_not_hit_the_next_one() {
-    let (list, answers) = sign_in_service().await;
-    let late = "../sei-relay/tests/common/late_block.js";
-    let worker = Worker::alone(free_port(), &[late, &format!("BLOCK_LIST:{list}")]);
-    let url = &worker.url;
-    let _old = frames(url, key(1), &certificate(1, 1)).await;
-    answers.lock().unwrap().0 = shared::blocks(7, 1);
+/// The ledger asks every second who is blocked.
+async fn is_told(answers: &Answers, number: u64, account: u8) {
+    answers.lock().unwrap().0 = shared::blocks(number, account);
     while answers.lock().unwrap().0.is_some() {
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The ledger knows where the Space is with account 5.
+async fn a_block_still_finds_it(answers: &Answers, space: &mut Socket) {
+    is_told(answers, 8, 5).await;
+    assert!(ends(space, secs(10)).await);
+}
+
+#[tokio::test]
+async fn a_late_word_that_an_account_is_blocked_does_not_hit_the_next_one() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    let worker = Worker::alone(free_port(), &[LATE, "QUICK:1", "LATE_BLOCK:1", &list]);
+    let url = &worker.url;
+    let _old = frames(url, key(1), &certificate(1, 1)).await;
+    is_told(&answers, 7, 1).await;
     // The word is on its way for 3.5 seconds.
     let mut space = frames(url, key(1), &certificate(5, 1)).await;
     sleep(secs(5)).await;
     still_reaches(url, &mut space).await;
-    // The ledger still knows where that account is.
-    answers.lock().unwrap().0 = shared::blocks(8, 5);
-    assert!(ends(&mut space, secs(10)).await);
+    a_block_still_finds_it(&answers, &mut space).await;
     let error = raw(url, key(2), Some(&device_of(1, 2))).await.err();
     assert!(error.unwrap().contains("(blocked)"));
 }
 
 #[tokio::test]
-async fn a_late_word_that_a_share_is_used_up_does_not_hit_the_next_account() {
-    let late = "../sei-relay/tests/common/late.js";
-    let worker = Worker::alone(free_port(), &[late, "ACCOUNT_MESSAGES:250"]);
+async fn what_the_account_before_takes_late_does_not_hide_the_next_one() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    // The first login asks twice, because the list has to be read before.
+    let worker = Worker::alone(free_port(), &[LATE, "QUICK:1", "LATE:3", &list]);
     let url = &worker.url;
-    // With fewer than 100 left it asks for more, and hears after 3.5 seconds that there are none.
     let mut old = frames(url, key(1), &certificate(1, 1)).await;
-    for _ in 0..200 {
-        old.send(packet(&[4], 9, b"nobody")).await.unwrap();
-    }
-    ping(&mut old, 1).await;
+    uses_many(&mut old).await;
+    sleep(secs(1)).await;
     let mut space = frames(url, key(1), &certificate(5, 1)).await;
     sleep(secs(5)).await;
     still_reaches(url, &mut space).await;
+    a_block_still_finds_it(&answers, &mut space).await;
+}
+
+/// The ledger let it in just before it heard of the block, and that answer is the later one.
+#[tokio::test]
+async fn a_block_ends_a_login_that_waits_for_its_answer() {
+    let (list, answers) = sign_in_service().await;
+    let list = format!("BLOCK_LIST:{list}");
+    let more = [LATE, "QUICK:1", "LATE:3", "DONE_FIRST:1", OPERATOR, &list];
+    let worker = Worker::alone(free_port(), &more);
+    let url = &worker.url;
+    let _another = frames(url, key(3), &certificate(3, 3)).await;
+    let mut space = ask(url, key(1), &certificate(1, 1)).await;
+    let its = "01".repeat(16);
+    while !operator(url, "accounts", &OPERATOR[13..])
+        .await
+        .contains(&its)
+    {
+        sleep(Duration::from_millis(20)).await;
+    }
+    is_told(&answers, 7, 1).await;
+    let said = timeout(secs(10), space.next()).await.unwrap();
+    let said = said.unwrap().unwrap().into_data();
+    assert_eq!((said[0], &said[said.len() - 7..]), (3, &b"blocked"[..]));
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    sleep(secs(4)).await;
+    still_reaches(url, &mut space).await;
+}
+
+#[tokio::test]
+async fn a_late_word_that_a_share_is_used_up_does_not_hit_the_next_account() {
+    let worker = Worker::alone(free_port(), &[LATE, "LATE:2", "ACCOUNT_MESSAGES:250"]);
+    let url = &worker.url;
+    let mut old = frames(url, key(1), &certificate(1, 1)).await;
+    uses_many(&mut old).await;
+    sleep(secs(1)).await;
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    sleep(secs(5)).await;
+    still_reaches(url, &mut space).await;
+
+    // Whose share is used up can sign in with another account on the same day.
+    let mut space = frames(url, key(3), &certificate(3, 3)).await;
+    uses_many(&mut space).await;
+    assert!(ends(&mut space, secs(3)).await);
+    assert!(refused(url, 3).await.unwrap().contains("(share-used-up"));
+    raw(url, key(3), Some(&certificate(4, 3))).await.unwrap();
+}
+
+/// The Space came back after midnight, with the same account.
+#[tokio::test]
+async fn what_the_ledger_said_yesterday_does_not_count_today() {
+    let check = async |answer: &str| {
+        let answer = format!("ANSWER:{answer}");
+        let more = [LATE, "LATE:2", "DONE_FIRST:1", &answer];
+        let worker = Worker::alone(free_port(), &more);
+        let url = &worker.url;
+        let mut old = frames(url, key(1), &certificate(1, 1)).await;
+        uses_many(&mut old).await;
+        sleep(secs(1)).await;
+        let mut space = frames(url, key(1), &certificate(1, 1)).await;
+        sleep(secs(5)).await;
+        still_reaches(url, &mut space).await;
+    };
+    check(r#"{"Taken":{"messages":2000,"day":1}}"#).await;
+    check(r#"{"UsedUp":{"until":1,"all":false}}"#).await;
 }

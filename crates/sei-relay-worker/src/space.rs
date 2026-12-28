@@ -79,6 +79,7 @@ enum Link {
     /// It has, and waits for what the ledger says.
     Asking {
         end: u64,
+        account: String,
     },
     Member(Member),
 }
@@ -142,7 +143,7 @@ impl Link {
 
     fn end(&self) -> Option<u64> {
         match self {
-            Self::Stranger { end, .. } | Self::Asking { end } => Some(*end),
+            Self::Stranger { end, .. } | Self::Asking { end, .. } => Some(*end),
             Self::Member(member) => member.end,
         }
     }
@@ -245,7 +246,7 @@ impl DurableObject for Space {
         if path == "/end" || path == "/block" {
             self.look_up().await?;
             match &*path {
-                "/end" => self.end_all(None),
+                "/end" => self.end_all(),
                 _ => self.end_of(&request.text().await?, Away::blocked()),
             }
             self.settle().await?;
@@ -344,7 +345,12 @@ impl Space {
     /// Why somebody with this grant does not get in, if that is known without the ledger.
     fn refusal(&self, claim: &Claim) -> Option<String> {
         match self.away.get() {
-            Some(away) if away.used_up && now() < away.until => Some(used_up(away.until, away.all)),
+            // Another account may have something left.
+            Some(away)
+                if away.used_up && now() < away.until && (away.all || claim.account.is_none()) =>
+            {
+                Some(used_up(away.until, away.all))
+            }
             Some(away) if away.blocked && now() < away.until && claim.account.is_none() => {
                 Some(Refusal::Blocked.code().into())
             }
@@ -404,9 +410,11 @@ impl Space {
             if member.day != now() / DAY {
                 member.left = 0;
             }
-            // The Space can have signed in with another account while the ledger was asked.
+            // Another connection of the Space can have come while the ledger was asked, with another
+            // account or on another day.
             if let Some((messages, day, account)) = more
                 && member.account.as_deref() == Some(account)
+                && day == now() / DAY
             {
                 member.left += messages;
                 member.day = day;
@@ -428,6 +436,7 @@ impl Space {
                 let more = Some((messages, day, &*account));
                 holder(&mut self.seats.borrow_mut(), more);
             }
+            Ok(Answer::UsedUp { until, .. }) if until <= now() => {}
             Ok(Answer::UsedUp { until, all }) => {
                 self.end_of(&account, Away::used_up(until, all));
             }
@@ -441,31 +450,39 @@ impl Space {
         }
     }
 
-    /// Ends every connection. `away` is what those hear who come next.
-    fn end_all(&self, away: Option<Away>) {
+    fn end_all(&self) {
         for socket in self.state.get_websockets() {
             self.end(&socket);
         }
-        self.away.set(away);
+        self.away.set(None);
         self.changed.set(true);
     }
 
     /// Ends what the Space has here with this account. Without another one it is `away` then, and so
-    /// its devices go too. Whoever is in a login goes on: that can be the Space with another account.
+    /// its devices go too. Whoever is in a login with another account goes on.
     fn end_of(&self, account: &str, away: Away) {
-        let end = |who: &dyn Fn(&Member) -> bool| {
-            for socket in self.state.get_websockets() {
-                if matches!(Link::of(&socket), Some(Link::Member(member)) if who(&member)) {
+        let before = self.away.get();
+        for socket in self.state.get_websockets() {
+            match Link::of(&socket) {
+                Some(Link::Member(member)) if member.account.as_deref() == Some(account) => {
                     self.end(&socket);
                 }
+                // The ledger may have let it in before it heard of the block.
+                Some(Link::Asking { account: its, .. }) if away.blocked && its == account => {
+                    deny(&socket, Refusal::Blocked.code());
+                    self.end(&socket);
+                }
+                _ => {}
             }
-        };
-        let before = self.away.get();
-        end(&|member| member.account.as_deref() == Some(account));
+        }
         if self.online.get() > 0 {
             return;
         }
-        end(&|_| true);
+        for socket in self.state.get_websockets() {
+            if matches!(Link::of(&socket), Some(Link::Member(_))) {
+                self.end(&socket);
+            }
+        }
         // The first time counts: whoever comes again does not make it longer.
         let said = before.filter(|old| old.blocked && away.blocked && now() < old.until);
         self.away.set(Some(said.unwrap_or(away)));
@@ -580,7 +597,10 @@ impl Space {
         let (mut left, mut day) = (ALONE, 0);
         if let Some(account) = &claim.account {
             let end = now() + LOGIN_TIME;
-            socket.serialize_attachment(Link::Asking { end })?;
+            socket.serialize_attachment(Link::Asking {
+                end,
+                account: account.clone(),
+            })?;
             // It may leave meanwhile, or take too long.
             let waits = || Link::of(socket).is_some_and(|link| !self.is_over(&link));
             let mut answer = self.take(account.clone(), FIRST, Some(end)).await;
@@ -605,11 +625,15 @@ impl Space {
                     self.end(socket);
                     return Ok(());
                 }
+                Ok(Answer::UsedUp { until, .. }) if until <= now() => {
+                    self.end(socket);
+                    return Ok(());
+                }
                 Ok(Answer::UsedUp { until, all }) => {
                     // First the reason: a client without one tries again soon.
                     refuse(&used_up(until, all))?;
                     if self.online.get() == 0 {
-                        self.end_all(Some(Away::used_up(until, all)));
+                        self.end_of(account, Away::used_up(until, all));
                     }
                     return Ok(());
                 }

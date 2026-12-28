@@ -29,8 +29,9 @@ const ALL: &str = "";
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS spent (day INTEGER, account TEXT, messages INTEGER NOT NULL,
   PRIMARY KEY (day, account)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS here (object TEXT PRIMARY KEY, account TEXT NOT NULL, day INTEGER NOT NULL)
-  WITHOUT ROWID;
+-- Where the Spaces are. One can have a row for the account before this one.
+CREATE TABLE IF NOT EXISTS here (object TEXT, account TEXT, day INTEGER NOT NULL,
+  PRIMARY KEY (object, account)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blocked (number INTEGER PRIMARY KEY, account TEXT NOT NULL);
 -- Has a row once the whole list of blocked accounts was read.
 CREATE TABLE IF NOT EXISTS complete (once INTEGER PRIMARY KEY);
@@ -231,6 +232,11 @@ impl Ledger {
                      DO UPDATE SET messages = messages + excluded.messages",
                     [number(day), who.into(), messages.into()],
                 )?;
+            }
+            // Only a login says which account the Space has now. The word of any other request may come
+            // after it did that with another one.
+            if take.until.is_some() {
+                self.run("DELETE FROM here WHERE object = ?", [(*take.object).into()])?;
             }
             self.run(
                 "INSERT OR REPLACE INTO here VALUES (?, ?, ?)",
