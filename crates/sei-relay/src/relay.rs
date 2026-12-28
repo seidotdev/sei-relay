@@ -73,7 +73,7 @@ struct Space {
     /// What went out for its owner. All Spaces of an account share it.
     sent: Arc<AtomicU64>,
     /// What its account may send today.
-    share: Option<Arc<Share>>,
+    share: Option<Share>,
     /// Ends every connection of the table.
     closed: CancellationToken,
     presence: Mutex<Presence>,
@@ -140,7 +140,7 @@ pub struct Relay {
     account_keys: Vec<(u8, VerifyingKey)>,
     allowed: HashSet<EndpointId>,
     account_egress: u32,
-    pub shares: Shares,
+    pub shares: Arc<Shares>,
     pub sources: Sources,
     keys: KeyCache,
     metrics: Arc<Metrics>,
@@ -163,7 +163,7 @@ impl Relay {
         account_keys: Vec<(u8, VerifyingKey)>,
         allowed: HashSet<EndpointId>,
         account_egress: u32,
-        shares: Shares,
+        shares: Arc<Shares>,
         sources: Sources,
     ) -> Self {
         Self {
@@ -309,7 +309,6 @@ impl Relay {
 
     /// Forgets the Spaces that have been away for too long, and sends their waiting devices off.
     pub fn sweep(&self) {
-        self.shares.turn(today());
         lock(&self.state).spaces.retain(|_, space| {
             // Its devices shall hear why they do not get in.
             if space.is_used_up() {

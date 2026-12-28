@@ -100,7 +100,8 @@ relay passed on between 0.8 and 7 Gbit/s with TLS.
   those of others take 3 ms.
 - **An account at two relays.** They do not ask each other. So give each relay a fixed part of what the
   account may send in a day, with `--account-messages` here and `ACCOUNT_MESSAGES` at the Worker: both
-  count the messages that arrive. A crash forgets those of the last minute.
+  count the messages that arrive. The computer writes down 2000 ahead for each account, so a crash can
+  only count too many. What it cannot write down, nobody may send.
 - **One address.** Four times that, because a home or an office shares one: 2,097,152 × 2,678,400
   × 1.06 = 6.0 TB, 66% of the month. Many accounts at one address cannot use it up either.
 - **Logins.** A refused login sends about 8 KB, most of it the certificates. 10/s × 8 KB ×

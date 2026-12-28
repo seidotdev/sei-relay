@@ -7,8 +7,15 @@
 #   PROGRAM      the file of the relay
 #   ACCOUNT_KEY  NUMBER:KEY of the sign-in service
 #   BLOCK_LIST   where that lists blocked accounts
+#   ACCOUNT_MESSAGES  what one account may send here in a day, or nothing for no limit
 set -euo pipefail
 : "${HOST:?}" "${MAIL:?}" "${PROGRAM:?}" "${ACCOUNT_KEY:?}" "${BLOCK_LIST:?}"
+# An account can use every official relay, so each of them has to hold a share.
+ACCOUNT_MESSAGES=${ACCOUNT_MESSAGES:-0}
+if [[ $HOST == *.sei.dev && ! $ACCOUNT_MESSAGES =~ ^[1-9][0-9]*$ ]]; then
+  echo "$HOST needs ACCOUNT_MESSAGES, which must be more than 0" >&2
+  exit 1
+fi
 export DEBIAN_FRONTEND=noninteractive
 
 # The Ubuntu image of Oracle refuses everything but SSH by itself, whatever the network allows.
@@ -38,7 +45,7 @@ StartLimitIntervalSec=0
 [Service]
 ExecStart=/usr/local/bin/sei-relay --url https://$HOST --https [::]:443 \\
   --tls-cert %d/cert --tls-key %d/key --state %S/sei-relay --metrics 127.0.0.1:9090 \\
-  --account-key $ACCOUNT_KEY --block-list $BLOCK_LIST
+  --account-key $ACCOUNT_KEY --block-list $BLOCK_LIST --account-messages $ACCOUNT_MESSAGES
 LoadCredential=cert:/etc/letsencrypt/live/$HOST/fullchain.pem
 LoadCredential=key:/etc/letsencrypt/live/$HOST/privkey.pem
 DynamicUser=yes

@@ -90,13 +90,16 @@ impl Meter {
     }
 }
 
-/// Replaces the file at once, so that a crash leaves the old one or the new one.
+/// Replaces the file at once, so that a crash leaves the old one or the new one, and the new one after
+/// this returned.
 pub fn save(file: &Path, value: &impl Serialize) -> Result<()> {
     let new = file.with_extension("new");
     let mut out = std::fs::File::create(&new)?;
     serde_json::to_writer(&mut out, value)?;
     out.sync_all()?;
-    Ok(std::fs::rename(new, file)?)
+    std::fs::rename(new, file)?;
+    let folder = file.parent().unwrap_or(Path::new("."));
+    Ok(std::fs::File::open(folder)?.sync_all()?)
 }
 
 pub fn today() -> Date {

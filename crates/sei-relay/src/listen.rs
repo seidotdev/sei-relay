@@ -274,7 +274,7 @@ impl Server {
         if let Some(quic) = self.quic {
             quic.shutdown().await?;
         }
-        self.relay.shares.save()?;
+        self.relay.shares.close()?;
         if let Some(meter) = self.meter {
             let mut meter = lock(&meter);
             meter.read()?;

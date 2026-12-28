@@ -30,6 +30,7 @@ fi
 scp -q "${to[@]}" "$program" "ubuntu@$address:/tmp/sei-relay"
 scp -q "${to[@]}" setup.sh "ubuntu@$address:/tmp/setup.sh"
 ssh "${to[@]}" "ubuntu@$address" sudo env "HOST=$HOST" "MAIL=$MAIL" PROGRAM=/tmp/sei-relay \
-  "ACCOUNT_KEY=$ACCOUNT_KEY" "BLOCK_LIST=$BLOCK_LIST" bash /tmp/setup.sh
+  "ACCOUNT_KEY=$ACCOUNT_KEY" "BLOCK_LIST=$BLOCK_LIST" \
+  "ACCOUNT_MESSAGES=${ACCOUNT_MESSAGES:-}" bash /tmp/setup.sh
 [ "$(curl -s --max-time 5 "https://$HOST/healthz")" = ok ]
 echo "https://$HOST runs"
