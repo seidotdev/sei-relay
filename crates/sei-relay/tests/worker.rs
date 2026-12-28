@@ -709,3 +709,49 @@ async fn a_login_whose_time_is_over_takes_nothing() {
     assert!(taken.ends_with("[]"), "{taken}");
     assert_eq!(refused(&worker.url, 1).await, None);
 }
+
+/// What the ledger says about the account that a Space had is not about the one that it has now.
+async fn still_reaches(url: &RelayUrl, space: &mut Socket) {
+    let mut device = frames(url, key(2), &device_of(1, 2)).await;
+    device.send(packet(&[4], 1, b"still here")).await.unwrap();
+    let got = frame(space).await.expect("it goes on");
+    assert!(got.ends_with(b"still here"));
+}
+
+#[tokio::test]
+async fn a_late_word_that_an_account_is_blocked_does_not_hit_the_next_one() {
+    let (list, answers) = sign_in_service().await;
+    let late = "../sei-relay/tests/common/late_block.js";
+    let worker = Worker::alone(free_port(), &[late, &format!("BLOCK_LIST:{list}")]);
+    let url = &worker.url;
+    let _old = frames(url, key(1), &certificate(1, 1)).await;
+    answers.lock().unwrap().0 = shared::blocks(7, 1);
+    while answers.lock().unwrap().0.is_some() {
+        sleep(Duration::from_millis(20)).await;
+    }
+    // The word is on its way for 3.5 seconds.
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    sleep(secs(5)).await;
+    still_reaches(url, &mut space).await;
+    // The ledger still knows where that account is.
+    answers.lock().unwrap().0 = shared::blocks(8, 5);
+    assert!(ends(&mut space, secs(10)).await);
+    let error = raw(url, key(2), Some(&device_of(1, 2))).await.err();
+    assert!(error.unwrap().contains("(blocked)"));
+}
+
+#[tokio::test]
+async fn a_late_word_that_a_share_is_used_up_does_not_hit_the_next_account() {
+    let late = "../sei-relay/tests/common/late.js";
+    let worker = Worker::alone(free_port(), &[late, "ACCOUNT_MESSAGES:250"]);
+    let url = &worker.url;
+    // With fewer than 100 left it asks for more, and hears after 3.5 seconds that there are none.
+    let mut old = frames(url, key(1), &certificate(1, 1)).await;
+    for _ in 0..200 {
+        old.send(packet(&[4], 9, b"nobody")).await.unwrap();
+    }
+    ping(&mut old, 1).await;
+    let mut space = frames(url, key(1), &certificate(5, 1)).await;
+    sleep(secs(5)).await;
+    still_reaches(url, &mut space).await;
+}

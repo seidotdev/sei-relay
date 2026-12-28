@@ -8,6 +8,10 @@ use sei_relay_grant::{Error, PROVISIONAL_SECONDS, VerifyingKey};
 /// back only half a minute after its Space, because it tries less and less often.
 pub const AWAY_SECONDS: u64 = 10 * 60;
 
+/// How long the devices of a Space hear that its account is blocked. After that it is only away. The
+/// list of blocked accounts has no such end.
+pub const BLOCKED_SECONDS: u64 = 60 * 60;
+
 /// What goes around every frame on the way: 4 bytes of WebSocket, 22 of TLS and 86 of TCP, IPv6 and
 /// Ethernet. Without it, answers of a few bytes could take many times what an account may have.
 pub const AROUND: usize = 112;

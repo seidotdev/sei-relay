@@ -113,8 +113,9 @@ struct Number {
 }
 
 #[derive(Deserialize)]
-struct Text {
-    t: String,
+struct Here {
+    object: String,
+    account: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,8 +155,7 @@ impl DurableObject for Ledger {
                 Response::from_json(&self.sql.exec(all, None)?.to_array::<Spent>()?)
             }
             "/end" => {
-                self.end(self.texts("SELECT object AS t FROM here", [])?, "end")
-                    .await?;
+                self.end("SELECT object, account FROM here", "end").await?;
                 Response::ok("")
             }
             _ => Response::error("", 404),
@@ -171,8 +171,9 @@ impl DurableObject for Ledger {
             [number(KEPT), number(today)],
         )?;
         self.pull().await;
-        let blocked = "SELECT object AS t FROM here WHERE account IN (SELECT account FROM blocked)";
-        let ended = self.end(self.texts(blocked, [])?, "block").await;
+        let blocked = "SELECT object, account FROM here \
+                       WHERE account IN (SELECT account FROM blocked)";
+        let ended = self.end(blocked, "block").await;
         // It asks for the list only while somebody is here.
         if self.count("SELECT count(*) AS n FROM here", [])? > 0 {
             self.state.storage().set_alarm(POLL).await?;
@@ -290,14 +291,22 @@ impl Ledger {
         }
     }
 
-    /// Asks these objects for `path`, which ends all their connections. One that fails does not keep
+    /// Asks the objects in `which` for `path`, which ends all their connections. One that fails does not keep
     /// the others.
-    async fn end(&self, objects: Vec<String>, path: &str) -> Result<()> {
+    async fn end(&self, which: &str, path: &str) -> Result<()> {
         let mut result = Ok(());
-        for object in objects {
+        let all: Vec<Here> = self.sql.exec(which, None)?.to_array()?;
+        for Here { object, account } in all {
+            // The Space can have signed in with another account meanwhile, also while it is asked.
+            let is = [(*object).into(), (*account).into()];
+            let still = "SELECT count(*) AS n FROM here WHERE object = ? AND account = ?";
+            if self.count(still, is.clone())? == 0 {
+                continue;
+            }
             let spaces = self.env.durable_object("SPACES")?;
-            match ask(spaces.id_from_string(&object)?.get_stub()?, path, None).await {
-                Ok(_) => self.run("DELETE FROM here WHERE object = ?", [object.into()])?,
+            let space = spaces.id_from_string(&object)?.get_stub()?;
+            match ask(space, path, Some(&account)).await {
+                Ok(_) => self.run("DELETE FROM here WHERE object = ? AND account = ?", is)?,
                 Err(error) => result = Err(error),
             }
         }
@@ -311,15 +320,6 @@ impl Ledger {
     fn count<const N: usize>(&self, query: &str, values: [SqlStorageValue; N]) -> Result<i64> {
         let row: Number = self.sql.exec(query, Some(values.to_vec()))?.one()?;
         Ok(row.n)
-    }
-
-    fn texts<const N: usize>(
-        &self,
-        query: &str,
-        values: [SqlStorageValue; N],
-    ) -> Result<Vec<String>> {
-        let rows: Vec<Text> = self.sql.exec(query, Some(values.to_vec()))?.to_array()?;
-        Ok(rows.into_iter().map(|row| row.t).collect())
     }
 }
 

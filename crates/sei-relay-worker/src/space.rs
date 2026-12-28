@@ -13,7 +13,7 @@ use crate::{
     now, open, relay_url,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
-use sei_relay_rules::{AROUND, AWAY_SECONDS, Refusal, may_send};
+use sei_relay_rules::{AROUND, AWAY_SECONDS, BLOCKED_SECONDS, Refusal, may_send};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
@@ -45,8 +45,6 @@ const LOW: u32 = 100;
 const ALONE: u32 = 100;
 /// Milliseconds between two questions to a ledger that does not answer.
 const PAUSE: u64 = 5000;
-/// Milliseconds for which the devices of a blocked Space hear that. Later it is only away.
-const BLOCKED: u64 = 30 * DAY;
 /// Under this name is stored how long the Space is away.
 const AWAY: &str = "away";
 /// Bytes a second for a Space when the variable makes no sense.
@@ -129,7 +127,7 @@ impl Away {
 
     fn blocked() -> Self {
         Self {
-            until: now() + BLOCKED,
+            until: now() + BLOCKED_SECONDS * 1000,
             used_up: false,
             all: false,
             blocked: true,
@@ -242,14 +240,14 @@ impl DurableObject for Space {
     }
 
     /// A new connection, whose grant is good. Or the ledger says that all have to go.
-    async fn fetch(&self, request: Request) -> Result<Response> {
-        let away = match request.path().as_str() {
-            "/end" => Some(None),
-            "/block" => Some(Some(Away::blocked())),
-            _ => None,
-        };
-        if let Some(away) = away {
-            self.end_all(away);
+    async fn fetch(&self, mut request: Request) -> Result<Response> {
+        let path = request.path();
+        if path == "/end" || path == "/block" {
+            self.look_up().await?;
+            match &*path {
+                "/end" => self.end_all(None),
+                _ => self.end_of(&request.text().await?, Away::blocked()),
+            }
             self.settle().await?;
             return Response::ok("");
         }
@@ -398,7 +396,7 @@ impl Space {
 
     /// Takes more from the ledger when little is left. Messages go on while it asks.
     async fn renew(&self, space: &Key) {
-        let holder = |all: &mut HashMap<Key, Vec<Seat>>, more: Option<(u32, u64)>| {
+        let holder = |all: &mut HashMap<Key, Vec<Seat>>, more: Option<(u32, u64, &str)>| {
             let seats = all.get_mut(space)?;
             let Seat { member, socket } = seats
                 .iter_mut()
@@ -406,7 +404,10 @@ impl Space {
             if member.day != now() / DAY {
                 member.left = 0;
             }
-            if let Some((messages, day)) = more {
+            // The Space can have signed in with another account while the ledger was asked.
+            if let Some((messages, day, account)) = more
+                && member.account.as_deref() == Some(account)
+            {
                 member.left += messages;
                 member.day = day;
                 let link = Link::Member(member.clone());
@@ -420,16 +421,17 @@ impl Space {
         if left >= LOW || now() < self.not_before.get() || self.asking.replace(true) {
             return;
         }
-        let answer = self.take(account, NEXT, None).await;
+        let answer = self.take(account.clone(), NEXT, None).await;
         self.asking.set(false);
         match answer {
             Ok(Answer::Taken { messages, day }) => {
-                holder(&mut self.seats.borrow_mut(), Some((messages, day)));
+                let more = Some((messages, day, &*account));
+                holder(&mut self.seats.borrow_mut(), more);
             }
             Ok(Answer::UsedUp { until, all }) => {
-                self.end_all(Some(Away::used_up(until, all)));
+                self.end_of(&account, Away::used_up(until, all));
             }
-            Ok(Answer::Refused(_)) => self.end_all(Some(Away::blocked())),
+            Ok(Answer::Refused(_)) => self.end_of(&account, Away::blocked()),
             // The next message does.
             Ok(Answer::AskAgain) => {}
             Err(error) => {
@@ -445,6 +447,28 @@ impl Space {
             self.end(&socket);
         }
         self.away.set(away);
+        self.changed.set(true);
+    }
+
+    /// Ends what the Space has here with this account. Without another one it is `away` then, and so
+    /// its devices go too. Whoever is in a login goes on: that can be the Space with another account.
+    fn end_of(&self, account: &str, away: Away) {
+        let end = |who: &dyn Fn(&Member) -> bool| {
+            for socket in self.state.get_websockets() {
+                if matches!(Link::of(&socket), Some(Link::Member(member)) if who(&member)) {
+                    self.end(&socket);
+                }
+            }
+        };
+        let before = self.away.get();
+        end(&|member| member.account.as_deref() == Some(account));
+        if self.online.get() > 0 {
+            return;
+        }
+        end(&|_| true);
+        // The first time counts: whoever comes again does not make it longer.
+        let said = before.filter(|old| old.blocked && away.blocked && now() < old.until);
+        self.away.set(Some(said.unwrap_or(away)));
         self.changed.set(true);
     }
 
@@ -485,7 +509,7 @@ impl Space {
         if !self.changed.replace(false) {
             return Ok(());
         }
-        let (_, next) = self.sweep();
+        let (logins, next) = self.sweep();
         if self.away.get().is_some_and(|away| away.until <= now()) {
             self.away.set(None);
         }
@@ -497,7 +521,8 @@ impl Space {
                 Some(away) => storage.put(AWAY, away).await?,
                 None => {
                     storage.delete(AWAY).await?;
-                    if self.online.get() == 0 {
+                    // A login may have told the ledger just now that the Space is here.
+                    if self.online.get() == 0 && logins == 0 {
                         self.tell_the_ledger().await;
                     }
                 }
@@ -570,8 +595,9 @@ impl Space {
                 Ok(Answer::Taken { messages, day }) => (messages, day),
                 Ok(Answer::Refused(why)) => {
                     refuse(&why)?;
-                    if self.online.get() == 0 {
-                        self.end_all(Some(Away::blocked()));
+                    // Its devices may wait for one with another account, of which this is an old copy.
+                    if !self.reachable() {
+                        self.end_of(account, Away::blocked());
                     }
                     return Ok(());
                 }

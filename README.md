@@ -194,7 +194,7 @@ cd crates/sei-relay-worker
   what is beyond it is lost and does not wait. After the object slept, it starts with a full second.
 - A receiver that does not read loses packets when 2 MiB wait for it, or 16 MiB for its whole Space.
 - Two times are stored for a Space, and nothing else: until when it is away and why, and that of the
-  next alarm. The alarm ends whatever has lasted too long. For 30 days the devices of a blocked Space
+  next alarm. The alarm ends whatever has lasted too long. For an hour the devices of a blocked Space
   hear that it is blocked.
 - One more object, the ledger, stores what each account took on a day, for a week, and who is blocked.
   While a Space is here, it also has the number of its object and the account.

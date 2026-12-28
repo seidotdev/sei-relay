@@ -32,7 +32,9 @@ use n0_error::{AnyError, anyerr};
 use n0_future::{Sink, Stream};
 use sei_relay_grant::{Verified, VerifyingKey, verify};
 pub use sei_relay_rules::Refusal;
-use sei_relay_rules::{AROUND, AWAY_SECONDS, Refusal::*, may_send, provisional_left};
+use sei_relay_rules::{
+    AROUND, AWAY_SECONDS, BLOCKED_SECONDS, Refusal::*, may_send, provisional_left,
+};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -48,6 +50,7 @@ use tokio::time::{Instant, Sleep, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 const AWAY: Duration = Duration::from_secs(AWAY_SECONDS);
+const BLOCKED: Duration = Duration::from_secs(BLOCKED_SECONDS);
 
 /// Frames that may wait for one receiver. More of them only make everything of an account later,
 /// and take memory for receivers that do not read.
@@ -131,8 +134,8 @@ impl Drop for Seat {
 struct State {
     spaces: HashMap<EndpointId, Arc<Space>>,
     blocked: HashSet<Account>,
-    /// Those that came with one of these accounts. Their devices shall hear that they are not just away.
-    blocked_spaces: HashMap<EndpointId, Account>,
+    /// Those that came with one of these accounts. Their devices hear that until then.
+    blocked_spaces: HashMap<EndpointId, (Account, Instant)>,
     /// The line for the month is reached. The day on which the relay opens again.
     reopens: Option<String>,
 }
@@ -213,7 +216,7 @@ impl Relay {
             Some(Verified::Space { account }) if state.blocked.contains(&account) => {
                 // It can be here with another account, and this is an old copy of it.
                 if !state.spaces.contains_key(&id) {
-                    state.blocked_spaces.insert(id, account);
+                    note(&mut state.blocked_spaces, id, account);
                 }
                 return Err(Blocked);
             }
@@ -224,8 +227,10 @@ impl Relay {
             None if !self.account_keys.is_empty() => return Err(SignInNeeded),
             None => Owner::Space(id),
             Some(Verified::Device { .. } | Verified::Provisional { .. }) => {
-                let account = state.blocked_spaces.get(&id);
-                if account.is_some_and(|account| state.blocked.contains(account)) {
+                let is_blocked = |(account, until): &(Account, Instant)| {
+                    Instant::now() < *until && state.blocked.contains(account)
+                };
+                if state.blocked_spaces.get(&id).is_some_and(is_blocked) {
                     return Err(Blocked);
                 }
                 let space = state.spaces.get(&id);
@@ -292,7 +297,7 @@ impl Relay {
         spaces.retain(|id, space| match space.owner {
             Owner::Account(account) if accounts.contains(&account) => {
                 space.closed.cancel();
-                blocked_spaces.insert(*id, account);
+                note(blocked_spaces, *id, account);
                 false
             }
             _ => true,
@@ -324,7 +329,11 @@ impl Relay {
 
     /// Forgets the Spaces that have been away for too long, and sends their waiting devices off.
     pub fn sweep(&self) {
-        lock(&self.state).spaces.retain(|_, space| {
+        let mut state = lock(&self.state);
+        state
+            .blocked_spaces
+            .retain(|_, (_, until)| Instant::now() < *until);
+        state.spaces.retain(|_, space| {
             // Its devices shall hear why they do not get in.
             if space.is_used_up() {
                 space.closed.cancel();
@@ -336,6 +345,7 @@ impl Relay {
             }
             stays
         });
+        drop(state);
         self.sources.sweep();
     }
 
@@ -396,6 +406,16 @@ impl Relay {
             line(&name, self.refused[refusal as usize].load(Relaxed));
         }
         text
+    }
+}
+
+/// The first time counts: whoever comes again does not make it longer.
+fn note(all: &mut HashMap<EndpointId, (Account, Instant)>, id: EndpointId, account: Account) {
+    let now = Instant::now();
+    let new = (account, now + BLOCKED);
+    let known = all.entry(id).or_insert(new);
+    if known.0 != account || known.1 <= now {
+        *known = new;
     }
 }
 
@@ -621,7 +641,7 @@ impl ExportKeyingMaterial for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sei_relay_grant::{SigningKey, device_grant, provisional_grant};
+    use sei_relay_grant::{SigningKey, device_grant, provisional_grant, space_certificate};
     use tokio::time::advance;
 
     /// Through a socket this would take ten minutes.
@@ -631,15 +651,17 @@ mod tests {
         let id = |byte| EndpointId::from_bytes(&key(byte).verifying_key().to_bytes()).unwrap();
         let (space, device) = (id(1), id(2));
         let grant = device_grant(&key(1), device.as_bytes());
-        let urls = RelayUrls::new(["https://relay.example".parse().unwrap()]).unwrap();
-        let relay = Relay::new(
-            urls,
-            vec![],
-            HashSet::new(),
-            0,
-            Shares::open(None, 0).unwrap(),
-            Sources::new(0, 0, 0),
-        );
+        let relay_of = |keys: &[(u8, VerifyingKey)]| {
+            Relay::new(
+                RelayUrls::new(["https://relay.example".parse().unwrap()]).unwrap(),
+                keys.to_vec(),
+                HashSet::new(),
+                0,
+                Shares::open(None, 0).unwrap(),
+                Sources::new(0, 0, 0),
+            )
+        };
+        let relay = relay_of(&[]);
         let admit = || relay.admit(device, Some(&grant));
 
         assert_eq!(
@@ -663,6 +685,21 @@ mod tests {
             waiting.space.closed.is_cancelled(),
             "whoever waited is sent off"
         );
+
+        // For an hour they hear that its account is blocked, however often it comes back.
+        let account = [7; 16];
+        let certificate = space_certificate(&key(250), 1, &account, space.as_bytes());
+        let blocks = relay_of(&[(1, key(250).verifying_key())]);
+        let _online = blocks.admit(space, Some(&certificate)).unwrap();
+        blocks.block(HashSet::from([account]));
+        let hears = || blocks.admit(device, Some(&grant)).err();
+        advance(Duration::from_secs(3599)).await;
+        assert_eq!(hears(), Some(Blocked));
+        assert!(blocks.admit(space, Some(&certificate)).is_err());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(hears(), Some(SpaceOffline));
+        blocks.sweep();
+        assert!(lock(&blocks.state).blocked_spaces.is_empty());
 
         // Whatever end a link names, it is of use for five minutes.
         let _online = relay.admit(space, None).unwrap();
