@@ -79,6 +79,7 @@ accounts limits only connections. An option changes each limit, and 0 turns it o
 | Option | With accounts | Without | |
 |---|---|---|---|
 | `--account-egress` | 512 KiB/s | none | Sent for one account, or for one Space without accounts |
+| `--account-messages` | none | none | Sent by one account in a day (UTC), with all its Spaces and devices. It needs `--state` |
 | `--ip-egress` | 2 MiB/s | none | Sent to one source address. An IPv6 /64 counts as one |
 | `--month-egress` | 9 TB | none | Sent by the computer in a calendar month (UTC). Then the relay closes until the next one |
 | `--ip-connections` | 1000 | 1000 | Open connections from one source address |
@@ -97,6 +98,9 @@ relay passed on between 0.8 and 7 Gbit/s with TLS.
   hour of steady work took about 38 MB, so four hours a day are 4.7 GB a month, 300 times less than
   the limit. While an account is at its limit, its own small requests take about 0.25 s, and
   those of others take 3 ms.
+- **An account at two relays.** They do not ask each other. So give each relay a fixed part of what the
+  account may send in a day, with `--account-messages` here and `ACCOUNT_MESSAGES` at the Worker: both
+  count the messages that arrive. A crash forgets those of the last minute.
 - **One address.** Four times that, because a home or an office shares one: 2,097,152 × 2,678,400
   × 1.06 = 6.0 TB, 66% of the month. Many accounts at one address cannot use it up either.
 - **Logins.** A refused login sends about 8 KB, most of it the certificates. 10/s × 8 KB ×
@@ -194,7 +198,7 @@ cd crates/sei-relay-worker
   While a Space is here, it also has the number of its object and the account.
 - `RELAY_MESSAGES` and `ACCOUNT_MESSAGES` are what all accounts and one account may take on a day (UTC).
   Spaces take 250 at first and then 2000 each time, so the ledger shows more than was used. Whoever has
-  nothing left is told `month-used-up` with the next day. A login, an alarm and a question to the
+  nothing left is told `share-used-up` with the next day, or `relay-used-up` when all have. A login, an alarm and a question to the
   ledger cost requests of their own, which these numbers do not have in them.
 - `BLOCK_LIST` is where the sign-in service has its block list. The ledger asks once a minute while
   somebody is here, and before the first Space gets in. When it gets no answer, who is blocked stays so.

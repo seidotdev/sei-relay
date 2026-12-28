@@ -424,7 +424,8 @@ async fn a_day_has_an_end() {
     assert!(ends(&mut space, secs(3)).await && ends(&mut device, secs(3)).await);
 
     let tomorrow = time::OffsetDateTime::now_utc().date().next_day().unwrap();
-    let closed = format!("(month-used-up: open again on {tomorrow})");
+    let closed = format!("(share-used-up: open again on {tomorrow})");
+    let all_closed = format!("(relay-used-up: open again on {tomorrow})");
     for (key, grant) in [(key(1), certificate(1, 1)), (key(2), device_of(1, 2))] {
         let error = raw(url, key, Some(&grant)).await.err().unwrap();
         assert!(error.contains(&closed), "{error}");
@@ -437,9 +438,22 @@ async fn a_day_has_an_end() {
     let mut other = frames(url, key(4), &certificate(2, 4)).await;
     let error = raw(url, key(5), Some(&certificate(3, 5))).await;
     let error = error.err().unwrap();
-    assert!(error.contains(&closed), "{error}");
+    assert!(error.contains(&all_closed), "{error}");
     ping(&mut other, 60).await;
     assert!(ends(&mut other, secs(3)).await);
+    // Whose limit it was outlives a sleep, and the account's own goes first: also for a Space that
+    // asks only now.
+    sleep(secs(15)).await;
+    for (key, grant, why) in [
+        (key(1), certificate(1, 1), &closed),
+        (key(2), device_of(1, 2), &closed),
+        (key(6), certificate(1, 6), &closed),
+        (key(4), certificate(2, 4), &all_closed),
+        (key(7), device_of(4, 7), &all_closed),
+    ] {
+        let error = raw(url, key, Some(&grant)).await.err().unwrap();
+        assert!(error.contains(why), "{error}");
+    }
 
     let taken = operator(url, "accounts", &OPERATOR[13..]).await;
     for (account, messages) in [("", 400), (&"01".repeat(16), 250), (&"02".repeat(16), 150)] {
@@ -460,7 +474,7 @@ async fn a_direct_session_outlives_the_end_of_a_day() {
         // It goes through some 200 a second on a busy computer.
         assert!(ends(&mut other, secs(20)).await);
     };
-    shared::a_direct_session_outlives_the_relay_that_closes(url, use_up).await;
+    shared::a_direct_session_outlives_the_relay_that_closes(url, "share-used-up", use_up).await;
 }
 
 /// Nobody pays for a device while its Space is away, so it can send only a little.

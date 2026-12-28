@@ -186,7 +186,7 @@ async fn one_account_cannot_use_up_the_relay() {
     let accounts: Vec<(&str, u64)> = (page.lines())
         .filter_map(|line| line.split_once(' '))
         .filter(|(account, _)| account.len() == 32)
-        .map(|(account, sent)| (account, sent.parse().unwrap()))
+        .map(|(account, rest)| (account, rest.split_once(' ').unwrap().0.parse().unwrap()))
         .collect();
     let [(first, most), (second, least)] = accounts[..] else {
         panic!("{page}");
@@ -451,12 +451,21 @@ async fn the_relay_closes_at_the_line_for_the_month() {
             sleep(Duration::from_millis(50)).await;
         }
     };
-    shared::a_direct_session_outlives_the_relay_that_closes(&url, use_up).await;
+    let why = "relay-used-up";
+    shared::a_direct_session_outlives_the_relay_that_closes(&url, why, use_up).await;
 
-    // The line holds after a restart, and is gone in a new month.
+    // The line holds after a restart, and is gone in a new month. Who has no share left hears that.
     relay.stop().await;
-    let (relay, url) = with_accounts(state.path(), &line).await;
-    assert!(raw(&url, key(1), Some(&certificate(1, 1))).await.is_err());
+    let day = time::OffsetDateTime::now_utc().date();
+    let kept = serde_json::json!({"day": day.to_string(), "messages": {"02".repeat(16): 5}});
+    std::fs::write(state.path().join("day.json"), kept.to_string()).unwrap();
+    let args = [&line[..], &["--account-messages", "5"]].concat();
+    let (relay, url) = with_accounts(state.path(), &args).await;
+    for (account, why) in [(1, "(relay-used-up: "), (2, "(share-used-up: ")] {
+        let error = raw(&url, key(account), Some(&certificate(account, account))).await;
+        let error = error.unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
     relay.stop().await;
     let file = state.path().join("month.json");
     let mut sent: serde_json::Value =
@@ -466,6 +475,43 @@ async fn the_relay_closes_at_the_line_for_the_month() {
     std::fs::write(&file, sent.to_string()).unwrap();
     let (_relay, url) = with_accounts(state.path(), &line).await;
     assert!(raw(&url, key(1), Some(&certificate(1, 1))).await.is_ok());
+}
+
+/// The same as the Worker's: all Spaces of an account and their devices share it.
+#[tokio::test]
+async fn an_account_has_its_share_of_a_day() {
+    let state = tempfile::tempdir().unwrap();
+    let share = ["--account-messages", "100"];
+    let (relay, url) = with_accounts(state.path(), &share).await;
+    let mut space = frames(&url, key(1), &certificate(1, 1)).await;
+    let mut second = frames(&url, key(3), &certificate(1, 3)).await;
+    let mut device = frames(&url, key(2), &device_of(1, 2)).await;
+    let mut other = frames(&url, key(4), &certificate(2, 4)).await;
+    ping(&mut device, 60).await;
+    ping(&mut second, 30).await;
+    assert!(!ends(&mut space, secs(2)).await);
+    ping(&mut device, 20).await;
+    for socket in [&mut device, &mut space, &mut second] {
+        assert!(ends(socket, secs(3)).await);
+    }
+    ping(&mut other, 50).await;
+    assert!(!ends(&mut other, secs(2)).await);
+
+    let tomorrow = time::OffsetDateTime::now_utc().date().next_day().unwrap();
+    let closed = format!("(share-used-up: open again on {tomorrow})");
+    let nobody = async |url| {
+        for (key, grant) in [(key(1), certificate(1, 1)), (key(5), certificate(1, 5))] {
+            let error = raw(url, key, Some(&grant)).await.unwrap_err();
+            assert!(error.contains(&closed), "{error}");
+        }
+    };
+    let error = raw(&url, key(2), Some(&device_of(1, 2))).await.unwrap_err();
+    assert!(error.contains(&closed), "{error}");
+    nobody(&url).await;
+    relay.stop().await;
+    let (_relay, url) = with_accounts(state.path(), &share).await;
+    nobody(&url).await;
+    raw(&url, key(4), Some(&certificate(2, 4))).await.unwrap();
 }
 
 #[tokio::test]

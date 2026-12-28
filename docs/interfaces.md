@@ -130,7 +130,8 @@ after a colon.
 | `sign-in-needed` | This relay wants a Space certificate |
 | `blocked` | The account of this Space is blocked. Its devices get `space-offline` |
 | `not-allowed` | This relay serves only certain Spaces, and this is not one |
-| `month-used-up: open again on 2027-01-01` | The relay is closed until that day (UTC), or it is for this account |
+| `share-used-up: open again on 2027-01-01` | This account has used its share of this relay until that day (UTC). It says nothing about another relay |
+| `relay-used-up: open again on 2027-01-01` | The relay is closed for everybody until that day (UTC). When the share is used up too, the reason is `share-used-up` |
 | `signature invalid` | The login is for another address: add the one that was dialed with `--url` |
 
 A connection beyond a limit for its source address is closed without a reason, or gets the HTTP
@@ -151,8 +152,9 @@ status 429 behind a proxy.
 | `sei_relay_refused_total{reason="…"}` | By reason: the words above, and those below |
 
 `/accounts`, beside `/metrics`, is for the operator who has to find an account that harms the others.
-Each line has an account that is here now and the bytes sent for it since it came, the most first. It
-is the one place that names accounts, so let nobody else reach that address, and keep no copy.
+Each line has an account that is here now, the bytes sent for it since it came, the most first, and the
+messages that it sent today (UTC). It is the one place that names accounts, so let nobody else reach that
+address, and keep no copy.
 
 These end a connection before anybody has logged in, so a client does not get them as a word:
 

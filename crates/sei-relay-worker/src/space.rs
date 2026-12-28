@@ -106,6 +106,10 @@ struct Away {
     until: u64,
     /// Nobody gets in before that. Otherwise devices may wait for the Space.
     used_up: bool,
+    /// Because the relay has nothing left for anybody. One that was stored without this counts as if
+    /// only the account had nothing.
+    #[serde(default)]
+    all: bool,
 }
 
 impl Link {
@@ -312,7 +316,7 @@ impl Space {
     /// Why somebody with this grant does not get in, if that is known without the ledger.
     fn refusal(&self, claim: &Claim) -> Option<String> {
         match self.away.get() {
-            Some(away) if away.used_up && now() < away.until => Some(used_up(away.until)),
+            Some(away) if away.used_up && now() < away.until => Some(used_up(away.until, away.all)),
             _ if claim.account.is_some() || self.reachable() => None,
             _ => Some(Refusal::SpaceOffline.code().into()),
         }
@@ -389,7 +393,7 @@ impl Space {
             Ok(Answer::Taken { messages, day }) => {
                 holder(&mut self.seats.borrow_mut(), Some((messages, day)));
             }
-            Ok(Answer::UsedUp { until }) => self.end_all(Some(until)),
+            Ok(Answer::UsedUp { until, all }) => self.end_all(Some((until, all))),
             Ok(Answer::Refused(_)) => self.end_all(None),
             // The next message does.
             Ok(Answer::AskAgain) => {}
@@ -400,14 +404,16 @@ impl Space {
         }
     }
 
-    /// Ends every connection. With `until` nobody gets in before that time.
-    fn end_all(&self, until: Option<u64>) {
+    /// Ends every connection. With `until` nobody gets in before that time, for want of messages: of
+    /// `all` accounts, or of this one.
+    fn end_all(&self, until: Option<(u64, bool)>) {
         for socket in self.state.get_websockets() {
             self.end(&socket);
         }
-        self.away.set(until.map(|until| Away {
+        self.away.set(until.map(|(until, all)| Away {
             until,
             used_up: true,
+            all,
         }));
         self.changed.set(true);
     }
@@ -537,11 +543,11 @@ impl Space {
                     self.end(socket);
                     return Ok(());
                 }
-                Ok(Answer::UsedUp { until }) => {
+                Ok(Answer::UsedUp { until, all }) => {
                     // First the reason: a client without one tries again soon.
-                    refuse(&used_up(until))?;
+                    refuse(&used_up(until, all))?;
                     if self.online.get() == 0 {
-                        self.end_all(Some(until));
+                        self.end_all(Some((until, all)));
                     }
                     return Ok(());
                 }
@@ -643,6 +649,7 @@ impl Space {
                     self.away.set(Some(Away {
                         until: now() + self.patience,
                         used_up: false,
+                        all: false,
                     }));
                 }
             }

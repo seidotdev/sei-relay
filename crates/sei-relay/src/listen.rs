@@ -28,6 +28,7 @@ use crate::{
     log,
     month::Meter,
     relay::{self, Refusal, Relay},
+    share::Shares,
 };
 use axum::{
     Router,
@@ -120,11 +121,16 @@ pub struct Server {
 
 impl Server {
     pub async fn start(args: Args) -> Result<Self> {
+        if let Some(state) = &args.state {
+            std::fs::create_dir_all(state)?;
+        }
+        let shares = args.state.as_ref().map(|state| state.join("day.json"));
         let relay = Arc::new(Relay::new(
             RelayUrls::new(args.urls.clone())?,
             args.account_keys.clone(),
             args.allowed_spaces.iter().copied().collect(),
             args.limit(args.account_egress, ACCOUNT_EGRESS),
+            Shares::open(shares, args.account_messages)?,
             Sources::new(
                 args.ip_connections,
                 args.ip_logins,
@@ -135,9 +141,6 @@ impl Server {
             log("WARNING: every Space may use this relay. --allow-space limits it to yours");
         }
         let mut tasks = JoinSet::new();
-        if let Some(state) = &args.state {
-            std::fs::create_dir_all(state)?;
-        }
 
         match (&args.block_list, &args.state) {
             (Some(url), Some(state)) => {
@@ -271,6 +274,7 @@ impl Server {
         if let Some(quic) = self.quic {
             quic.shutdown().await?;
         }
+        self.relay.shares.save()?;
         if let Some(meter) = self.meter {
             let mut meter = lock(&meter);
             meter.read()?;
@@ -319,6 +323,13 @@ async fn every_second(relay: Arc<Relay>, meter: Option<Arc<std::sync::Mutex<Mete
         tick.tick().await;
         second = (second + 1) % 60;
         relay.sweep();
+        if second == 0
+            && let Err(error) = relay.shares.save()
+        {
+            log(format!(
+                "ALARM: cannot keep what each account used today: {error}"
+            ));
+        }
         let Some(meter) = &meter else { continue };
         let mut meter = lock(meter);
         let mut look = || {

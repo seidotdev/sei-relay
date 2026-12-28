@@ -20,7 +20,10 @@ pub enum Refusal {
     Blocked,
     NotAllowed,
     SpaceOffline,
-    MonthUsedUp,
+    /// This account has used what it may have here in a day. Another relay may have some left for it.
+    ShareUsedUp,
+    /// All accounts together have used what this relay may have.
+    RelayUsedUp,
     // These end a connection before anybody has logged in.
     WrongKeyOrUrl,
     LoginFailed,
@@ -29,21 +32,22 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         BadGrant,
         Expired,
         SignInNeeded,
         Blocked,
         NotAllowed,
         SpaceOffline,
-        MonthUsedUp,
+        ShareUsedUp,
+        RelayUsedUp,
         WrongKeyOrUrl,
         LoginFailed,
         OldProtocol,
         TooManyConnections,
     ];
 
-    /// `docs/interfaces.md` promises these: to clients those up to `month-used-up`, and all of them
+    /// `docs/interfaces.md` promises these: to clients those up to `relay-used-up`, and all of them
     /// as reasons in the totals.
     pub fn code(self) -> &'static str {
         match self {
@@ -53,7 +57,8 @@ impl Refusal {
             Blocked => "blocked",
             NotAllowed => "not-allowed",
             SpaceOffline => "space-offline",
-            MonthUsedUp => "month-used-up",
+            ShareUsedUp => "share-used-up",
+            RelayUsedUp => "relay-used-up",
             WrongKeyOrUrl => "wrong-key-or-url",
             LoginFailed => "login-failed",
             OldProtocol => "old-protocol",

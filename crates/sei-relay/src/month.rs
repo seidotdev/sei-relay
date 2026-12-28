@@ -99,7 +99,7 @@ pub fn save(file: &Path, value: &impl Serialize) -> Result<()> {
     Ok(std::fs::rename(new, file)?)
 }
 
-fn today() -> Date {
+pub fn today() -> Date {
     OffsetDateTime::now_utc().date()
 }
 

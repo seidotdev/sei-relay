@@ -336,9 +336,11 @@ pub async fn the_last_whole_list_counts<R>(
 }
 
 /// Whoever has a way of their own by the time that the relay closes does not need it any more.
-/// `use_up` returns when the relay has closed. It gets a session that has nothing but the relay.
+/// `use_up` returns when the relay has closed, for the reason `why`. It gets a session that has
+/// nothing but the relay.
 pub async fn a_direct_session_outlives_the_relay_that_closes(
     url: &RelayUrl,
+    why: &str,
     use_up: impl AsyncFnOnce(Connection),
 ) {
     let near = |grant| Net {
@@ -361,10 +363,10 @@ pub async fn a_direct_session_outlives_the_relay_that_closes(
     assert!(echo(&relayed).await && echo(&direct).await);
 
     use_up(relayed.clone()).await;
-    let closed = "month-used-up: open again on 20";
+    let closed = format!("{why}: open again on 20");
     for endpoint in [&space, &device, &far] {
         let why = denied(endpoint).await;
-        assert!(why.starts_with(closed), "{why}");
+        assert!(why.starts_with(&closed), "{why}");
     }
     for (key, grant) in [(key(1), certificate(1, 1)), (key(2), device_of(1, 2))] {
         let error = raw(url, key, Some(&grant)).await.unwrap_err();

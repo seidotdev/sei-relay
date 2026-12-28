@@ -26,6 +26,7 @@ mod limits;
 mod listen;
 mod month;
 mod relay;
+mod share;
 
 use clap::Parser;
 use ipnet::IpNet;
@@ -89,7 +90,8 @@ pub struct Args {
     /// Seconds between two looks at that list.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     block_list_every: u64,
-    /// A directory for what must outlive a restart: the blocked accounts and this month's traffic.
+    /// A directory for what must outlive a restart: the blocked accounts, this month's traffic
+    /// and what each account used today.
     #[arg(long, value_name = "DIRECTORY")]
     state: Option<PathBuf>,
 
@@ -97,6 +99,11 @@ pub struct Args {
     /// accounts. [default: 524288 with --account-key, else 0]
     #[arg(long)]
     account_egress: Option<u32>,
+    /// Messages that one account may send in a day (UTC), with all its Spaces and their devices. If it
+    /// can use another relay too, this is its share here: the shares together are what it may have.
+    /// [default: 0]
+    #[arg(long, default_value_t = 0, requires = "state")]
+    account_messages: u64,
     /// Bytes a second that the relay sends to one source address. An IPv6 /64 counts as one.
     /// [default: 2097152 with --account-key, else 0]
     #[arg(long)]

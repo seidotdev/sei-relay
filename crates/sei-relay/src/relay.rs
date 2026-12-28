@@ -13,6 +13,8 @@
 use crate::{
     limits::{Bucket, SharedBucket, Slot, Sources, lock},
     log,
+    month::today,
+    share::{Account, Share, Shares},
 };
 use axum::extract::ws::{Message, WebSocket};
 use bytes::Bytes;
@@ -55,8 +57,6 @@ const QUEUE: usize = 16;
 /// its connections share: too short, and many busy devices would cut each other off.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-type Account = [u8; 16];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Account(Account),
@@ -72,6 +72,8 @@ struct Space {
     egress: Option<SharedBucket>,
     /// What went out for its owner. All Spaces of an account share it.
     sent: Arc<AtomicU64>,
+    /// What its account may send today.
+    share: Option<Arc<Share>>,
     /// Ends every connection of the table.
     closed: CancellationToken,
     presence: Mutex<Presence>,
@@ -87,6 +89,10 @@ impl Space {
     fn reachable(&self) -> bool {
         let presence = lock(&self.presence);
         presence.online > 0 || presence.left.elapsed() < AWAY
+    }
+
+    fn is_used_up(&self) -> bool {
+        self.share.as_ref().is_some_and(|share| share.is_used_up())
     }
 }
 
@@ -134,6 +140,7 @@ pub struct Relay {
     account_keys: Vec<(u8, VerifyingKey)>,
     allowed: HashSet<EndpointId>,
     account_egress: u32,
+    pub shares: Shares,
     pub sources: Sources,
     keys: KeyCache,
     metrics: Arc<Metrics>,
@@ -156,6 +163,7 @@ impl Relay {
         account_keys: Vec<(u8, VerifyingKey)>,
         allowed: HashSet<EndpointId>,
         account_egress: u32,
+        shares: Shares,
         sources: Sources,
     ) -> Self {
         Self {
@@ -163,6 +171,7 @@ impl Relay {
             account_keys,
             allowed,
             account_egress,
+            shares,
             sources,
             keys: KeyCache::new(1 << 16),
             metrics: Arc::default(),
@@ -191,21 +200,33 @@ impl Relay {
             }
         };
         let mut state = lock(&self.state);
-        if state.reopens.is_some() {
-            return Err(MonthUsedUp);
-        }
         if !self.allowed.is_empty() && !self.allowed.contains(&id) {
             return Err(NotAllowed);
         }
+        // What is so for this account goes first: a client may try another relay when this one is
+        // closed for all.
+        let open = || match state.reopens {
+            Some(_) => Err(RelayUsedUp),
+            None => Ok(()),
+        };
         let owner = match verified {
             Some(Verified::Space { account }) if state.blocked.contains(&account) => {
                 return Err(Blocked);
+            }
+            Some(Verified::Space { account }) if self.shares.of(account).is_used_up() => {
+                return Err(ShareUsedUp);
             }
             Some(Verified::Space { account }) => Owner::Account(account),
             None if !self.account_keys.is_empty() => return Err(SignInNeeded),
             None => Owner::Space(id),
             Some(Verified::Device { .. } | Verified::Provisional { .. }) => {
-                let space = state.spaces.get(&id).filter(|space| space.reachable());
+                let space = state.spaces.get(&id);
+                if space.is_some_and(|space| space.is_used_up()) {
+                    return Err(ShareUsedUp);
+                }
+                open()?;
+                let is_open = |space: &&Arc<Space>| !space.closed.is_cancelled();
+                let space = space.filter(is_open).filter(|space| space.reachable());
                 let space = space.ok_or(SpaceOffline)?.clone();
                 let until = match verified {
                     Some(Verified::Provisional { expires_at, .. }) => {
@@ -217,8 +238,9 @@ impl Relay {
                 return Ok(Seat::new(space, false, until));
             }
         };
+        open()?;
         if let Some(space) = state.spaces.get(&id) {
-            if space.owner == owner {
+            if space.owner == owner && !space.closed.is_cancelled() {
                 return Ok(Seat::new(space.clone(), true, None));
             }
             // It signed in with another account. What the old one paid for ends.
@@ -235,6 +257,10 @@ impl Relay {
             egress: match shared {
                 Some(space) => space.egress.clone(),
                 None => Bucket::egress(self.account_egress),
+            },
+            share: match owner {
+                Owner::Account(account) => Some(self.shares.of(account)),
+                Owner::Space(_) => None,
             },
             closed: CancellationToken::new(),
             presence: Mutex::new(Presence {
@@ -283,7 +309,13 @@ impl Relay {
 
     /// Forgets the Spaces that have been away for too long, and sends their waiting devices off.
     pub fn sweep(&self) {
+        self.shares.turn(today());
         lock(&self.state).spaces.retain(|_, space| {
+            // Its devices shall hear why they do not get in.
+            if space.is_used_up() {
+                space.closed.cancel();
+                return true;
+            }
             let stays = space.reachable();
             if !stays {
                 space.closed.cancel();
@@ -300,19 +332,26 @@ impl Relay {
     }
 
     /// For the operator, who must find the account that harms the others: the bytes sent for each
-    /// one that is here now, the most first. It names accounts, so it never goes into a log.
+    /// one that is here now, the most first, and its messages of today. It names accounts, so it
+    /// never goes into a log.
     pub fn accounts(&self) -> String {
         let mut accounts: Vec<_> = {
             let state = lock(&self.state);
             let sent = state.spaces.values().filter_map(|space| match space.owner {
-                Owner::Account(account) => Some((account, space.sent.load(Relaxed))),
+                Owner::Account(account) => {
+                    let messages = space.share.as_ref().map_or(0, |share| share.used());
+                    Some((account, (space.sent.load(Relaxed), messages)))
+                }
                 Owner::Space(_) => None,
             });
             sent.collect::<HashMap<_, _>>().into_iter().collect()
         };
         accounts.sort_by_key(|(_, sent)| std::cmp::Reverse(*sent));
-        let line = |(account, sent): (Account, u64)| {
-            format!("{} {sent}\n", data_encoding::HEXLOWER.encode(&account))
+        let line = |(account, (sent, messages)): (Account, (u64, u64))| {
+            format!(
+                "{} {sent} {messages}\n",
+                data_encoding::HEXLOWER.encode(&account)
+            )
         };
         accounts.into_iter().map(line).collect()
     }
@@ -348,9 +387,10 @@ impl Relay {
 
 impl State {
     fn end_all(&mut self) {
-        for (_, space) in self.spaces.drain() {
+        self.spaces.retain(|_, space| {
             space.closed.cancel();
-        }
+            space.is_used_up()
+        });
     }
 }
 
@@ -387,7 +427,12 @@ pub async fn serve(
         Err(refusal) => {
             relay.count(refusal);
             let mut reason = refusal.code().to_owned();
-            if let (MonthUsedUp, Some(day)) = (refusal, &lock(&relay.state).reopens) {
+            let day = match refusal {
+                RelayUsedUp => lock(&relay.state).reopens.clone(),
+                ShareUsedUp => today().next_day().map(|day| day.to_string()),
+                _ => None,
+            };
+            if let Some(day) = day {
                 reason = format!("{reason}: open again on {day}");
             }
             // An error either way: that it is refused, or that it has already gone.
@@ -445,6 +490,16 @@ impl Link {
         self.ended
     }
 
+    /// Counts one message for the account. Says whether it may still send it.
+    fn takes_one(&mut self) -> bool {
+        let share = self
+            .seat
+            .as_ref()
+            .and_then(|seat| seat.space.share.as_ref());
+        self.ended = share.is_some_and(|share| !share.take());
+        !self.ended
+    }
+
     /// Every step of a write asks this first, so that a receiver that does not read cannot hold
     /// back the end of its connection.
     fn check_over(&mut self, cx: &mut Context<'_>) -> Result<(), StreamError> {
@@ -475,7 +530,11 @@ impl Stream for Link {
             return Poll::Ready(None);
         }
         loop {
-            return Poll::Ready(match ready!(Pin::new(&mut self.socket).poll_next(cx)) {
+            let next = ready!(Pin::new(&mut self.socket).poll_next(cx));
+            if matches!(next, Some(Ok(Message::Binary(_)))) && !self.takes_one() {
+                return Poll::Ready(None);
+            }
+            return Poll::Ready(match next {
                 Some(Ok(Message::Binary(frame)))
                     if may_send(self.only.as_ref().map(EndpointId::as_bytes), &frame) =>
                 {
@@ -559,7 +618,14 @@ mod tests {
         let (space, device) = (id(1), id(2));
         let grant = device_grant(&key(1), device.as_bytes());
         let urls = RelayUrls::new(["https://relay.example".parse().unwrap()]).unwrap();
-        let relay = Relay::new(urls, vec![], HashSet::new(), 0, Sources::new(0, 0, 0));
+        let relay = Relay::new(
+            urls,
+            vec![],
+            HashSet::new(),
+            0,
+            Shares::open(None, 0).unwrap(),
+            Sources::new(0, 0, 0),
+        );
         let admit = || relay.admit(device, Some(&grant));
 
         assert_eq!(

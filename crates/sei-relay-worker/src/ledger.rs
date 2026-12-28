@@ -61,14 +61,21 @@ pub enum Answer {
     /// Nothing is left until this time, in milliseconds since 1970.
     UsedUp {
         until: u64,
+        /// For nobody. Otherwise only for this account, also when it does not say.
+        #[serde(default)]
+        all: bool,
     },
 }
 
 /// What a client gets to read when nothing is left before `until`.
-pub fn used_up(until: u64) -> String {
+pub fn used_up(until: u64, all: bool) -> String {
     let date = js_sys::Date::new(&(until as f64).into()).to_iso_string();
     let date = String::from(date);
-    let word = Refusal::MonthUsedUp.code();
+    let word = match all {
+        true => Refusal::RelayUsedUp,
+        false => Refusal::ShareUsedUp,
+    };
+    let word = word.code();
     format!("{word}: open again on {}", &date[..10])
 }
 
@@ -200,21 +207,22 @@ impl Ledger {
                     .unwrap_or(or),
             )
         };
+        // The account goes first: a client may try another relay when this one has nothing for anybody.
         let limits = [
-            (ALL, limit("RELAY_MESSAGES", RELAY)),
             (&*take.account, limit("ACCOUNT_MESSAGES", ACCOUNT)),
+            (ALL, limit("RELAY_MESSAGES", RELAY)),
         ];
         // Both or none.
-        let messages = storage.transaction_sync(|| {
+        let taken = storage.transaction_sync(|| {
             let mut messages = i64::from(take.messages);
             for (who, limit) in limits {
                 let spent = "SELECT coalesce(sum(messages), 0) AS n FROM spent \
                              WHERE day = ? AND account = ?";
                 let spent = self.count(spent, [number(day), who.into()])?;
                 messages = messages.min(limit - spent);
-            }
-            if messages <= 0 {
-                return Ok(0);
+                if messages <= 0 {
+                    return Ok(Err(who == ALL));
+                }
             }
             for (who, _) in limits {
                 self.run(
@@ -227,18 +235,19 @@ impl Ledger {
                 "INSERT OR REPLACE INTO here VALUES (?, ?, ?)",
                 [(*take.object).into(), (*take.account).into(), number(day)],
             )?;
-            Ok(messages as u32)
+            Ok(Ok(messages as u32))
         })?;
         // Without an alarm nobody has asked for the list lately. It is renewed at once, but the
         // login does not wait for that: the sign-in service may be away.
-        if messages > 0 && storage.get_alarm().await?.is_none() {
+        if taken.is_ok() && storage.get_alarm().await?.is_none() {
             storage.set_alarm(0).await?;
         }
-        Ok(match messages {
-            0 => Answer::UsedUp {
+        Ok(match taken {
+            Ok(messages) => Answer::Taken { messages, day },
+            Err(all) => Answer::UsedUp {
                 until: (day + 1) * DAY,
+                all,
             },
-            messages => Answer::Taken { messages, day },
         })
     }
 
